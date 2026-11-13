@@ -43,6 +43,7 @@ export function useJobUrlPreview(args: {
 
   const clearDiscoveryForUrlChange = useCallback(() => {
     requestIdRef.current += 1;
+    setIsAutofilling(false);
     setPreview(null);
     setConfirmedDiscovery(null);
     setAutofillError(null);

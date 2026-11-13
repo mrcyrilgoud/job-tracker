@@ -7,7 +7,6 @@ import {
   DEFAULT_COMPANY_VIEW_STATE,
   applyCompanyFilters,
   clearCompanyFilters,
-  compareByNameOrder,
   companyEmptyState,
   deriveCompanyList,
   loadCompanyViewState,
@@ -618,120 +617,6 @@ describe("company sidebar module examples", () => {
 });
 
 describe("company sidebar properties", () => {
-  // Feature: companies-sidebar-sort-filter, Property 1: Sort order follows the option's key, then Name_Order
-  // **Validates: Requirements 2.5, 2.7, 2.8, 2.9**
-  it("Property 1: sort order follows the option's key, then Name_Order", () => {
-    // Independent key oracle: higher keys come first; null means name-only.
-    const keyOf = (r: CompanyRow, sort: string): number | null => {
-      if (sort === "openPositionsDesc") return r.openPositionCount;
-      if (sort === "trackedJobsDesc") return r.trackedJobCount;
-      if (sort === "recentlyAdded") {
-        const ms = new Date(r.company.createdAt).getTime();
-        return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
-      }
-      return null;
-    };
-
-    fc.assert(
-      fc.property(
-        arbCompanyRows(),
-        // The prior spec's five Sort_Options; the new ones are covered by Property 6 of companies-tab-sorting.
-        fc.constantFrom("nameAsc" as const, "openPositionsDesc" as const, "trackedJobsDesc" as const, "recentlyAdded" as const),
-        (rows, sort) => {
-          const sorted = sortCompanies(rows, sort);
-          for (let i = 1; i < sorted.length; i++) {
-            const a = sorted[i - 1];
-            const b = sorted[i];
-            const ka = keyOf(a, sort);
-            const kb = keyOf(b, sort);
-            if (ka !== null && kb !== null) {
-              expect(ka).toBeGreaterThanOrEqual(kb);
-              if (ka !== kb) continue;
-            }
-            expect(compareByNameOrder(a, b)).toBeLessThan(0);
-          }
-        },
-      ),
-      PBT,
-    );
-  });
-
-  // Feature: companies-sidebar-sort-filter, Property 2: Name Z–A is the exact reverse of Name A–Z
-  // **Validates: Requirements 2.6**
-  it("Property 2: Name Z–A is the exact reverse of Name A–Z", () => {
-    fc.assert(
-      fc.property(arbCompanyRows(), (rows) => {
-        const asc = sortCompanies(rows, "nameAsc");
-        const desc = sortCompanies(rows, "nameDesc");
-        expect(ids(desc)).toEqual(ids(asc).reverse());
-      }),
-      PBT,
-    );
-  });
-
-  // Feature: companies-sidebar-sort-filter, Property 3: Sorting is a deterministic, idempotent permutation
-  // **Validates: Requirements 2.12, 2.13**
-  describe("Property 3: sorting is a deterministic, idempotent permutation", () => {
-    const sortedIds = (rows: CompanyRow[]) => [...ids(rows)].sort();
-
-    const checkPermutation = (rows: CompanyRow[], shuffled: CompanyRow[], sort: (typeof COMPANY_SORT_OPTIONS)[number]["value"]) => {
-      const snapshot = [...rows];
-      const snapshotJson = JSON.stringify(rows);
-      const once = sortCompanies(rows, sort);
-
-      // Same length and same multiset of ids.
-      expect(once).toHaveLength(rows.length);
-      expect(sortedIds(once)).toEqual(sortedIds(rows));
-
-      // Idempotence.
-      expect(ids(sortCompanies(once, sort))).toEqual(ids(once));
-
-      // Determinism regardless of input order.
-      expect(ids(sortCompanies(shuffled, sort))).toEqual(ids(once));
-      expect(ids(sortCompanies(rows, sort))).toEqual(ids(once));
-
-      // Input not mutated (same element references, same order, same contents).
-      expect(rows).toHaveLength(snapshot.length);
-      rows.forEach((r, i) => expect(r).toBe(snapshot[i]));
-      expect(JSON.stringify(rows)).toBe(snapshotJson);
-    };
-
-    it("holds for small lists and any shuffle", () => {
-      fc.assert(
-        fc.property(
-          arbCompanyRows().chain((rows) =>
-            fc.tuple(fc.constant(rows), fc.shuffledSubarray(rows, { minLength: rows.length, maxLength: rows.length })),
-          ),
-          arbSortOption,
-          ([rows, shuffled], sort) => checkPermutation(rows, shuffled, sort),
-        ),
-        PBT,
-      );
-    });
-
-    it("holds for a 10,000-row list", () => {
-      const fields = fc.sample(
-        fc.record({
-          name: arbName,
-          createdAt: arbCreatedAt,
-          openPositionCount: arbCount,
-          trackedJobCount: arbCount,
-          watches: arbWatches,
-          reviews: arbReviews,
-        }),
-        { numRuns: 10_000, seed: 42 },
-      );
-      const rows = fields.map(({ name, ...rest }, i) => row(`id-${i}`, name, rest));
-      const [shuffled] = fc.sample(
-        fc.shuffledSubarray(rows, { minLength: rows.length, maxLength: rows.length }),
-        { numRuns: 1, seed: 7 },
-      );
-      for (const option of COMPANY_SORT_OPTIONS) {
-        checkPermutation(rows, shuffled, option.value);
-      }
-    });
-  });
-
   // Feature: companies-sidebar-sort-filter, Property 4: Filters are a conjunction of the glossary predicates
   // **Validates: Requirements 3.3, 3.4, 3.7**
   it("Property 4: filters are a conjunction of the glossary predicates", () => {

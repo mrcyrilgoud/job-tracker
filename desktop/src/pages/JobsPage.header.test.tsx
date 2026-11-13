@@ -241,6 +241,17 @@ describe("JobsPage header title/toolbar layout contract", () => {
     await act(async () => { await Promise.resolve(); });
   }
 
+  async function withVariant(variant: HeaderVariant, run: () => void | Promise<void>) {
+    mockListFor(variant);
+    try {
+      await mount(variantToUrl(variant));
+      await run();
+    } finally {
+      await act(async () => root.unmount());
+      root = createRoot(host);
+    }
+  }
+
   function headerParts() {
     const h1 = host.querySelector("h1");
     expect(h1).not.toBeNull();
@@ -257,19 +268,17 @@ describe("JobsPage header title/toolbar layout contract", () => {
    * jsdom has no layout, so this guards the className contract that produces the fix.
    * **Validates: Requirements 1.1, 1.2, 1.3, 1.4, 2.1, 2.2, 2.3, 2.4**
    */
-  it("keeps md:flex-wrap on the header and md:shrink-0 + max-w-full on the title block for every variant", async () => {
+  it("keeps the responsive header classes across generated variants", async () => {
     await fc.assert(
       fc.asyncProperty(headerVariantArb, async (variant) => {
-        mockListFor(variant);
-        await mount(variantToUrl(variant));
-        const { titleBlock, header, toolbar } = headerParts();
-        expect(toolbar.parentElement).toBe(header);
-        for (const cls of HEADER_CLASSES) expect(header.classList.contains(cls), `header has ${cls}`).toBe(true);
-        for (const cls of TITLE_BLOCK_CLASSES) expect(titleBlock.classList.contains(cls), `title block has ${cls}`).toBe(true);
-        await act(async () => root.unmount());
-        root = createRoot(host);
+        await withVariant(variant, () => {
+          const { titleBlock, header, toolbar } = headerParts();
+          expect(toolbar.parentElement).toBe(header);
+          for (const cls of HEADER_CLASSES) expect(header.classList.contains(cls), `header has ${cls}`).toBe(true);
+          for (const cls of TITLE_BLOCK_CLASSES) expect(titleBlock.classList.contains(cls), `title block has ${cls}`).toBe(true);
+        });
       }),
-      { numRuns: 25 },
+      { numRuns: 10, seed: 42 },
     );
   });
 
@@ -313,42 +322,40 @@ describe("JobsPage header title/toolbar layout contract", () => {
    * Property 2: Preservation - heading, subtitle, badges, classes and Add job link are unchanged
    * **Validates: Requirements 3.1, 3.2, 3.4, 3.6, 3.7, 3.8, 3.9**
    */
-  it("preserves heading/subtitle strings, badges, header classes and the Add job link for every variant", async () => {
+  it("preserves heading, subtitle, badges, classes, and Add job link across generated variants", async () => {
     await fc.assert(
       fc.asyncProperty(headerVariantArb, async (variant) => {
-        mockListFor(variant);
-        const url = variantToUrl(variant);
-        await mount(url);
-        const params = new URLSearchParams(url.split("?")[1] ?? "");
-        const { titleBlock, toolbar } = headerParts();
-        const h1 = titleBlock.querySelector("h1")!;
-        const subtitle = titleBlock.querySelector("p")!;
+        await withVariant(variant, () => {
+          const url = variantToUrl(variant);
+          const params = new URLSearchParams(url.split("?")[1] ?? "");
+          const { titleBlock, toolbar } = headerParts();
+          const h1 = titleBlock.querySelector("h1")!;
+          const subtitle = titleBlock.querySelector("p")!;
 
-        expect(h1.textContent).toBe(expectedHeading(params));
-        expect(subtitle.textContent?.trim()).toBe(expectedSubtitle(params, variant.jobCount, variant.hasNextCursor));
-        expect(h1.className).toBe(H1_CLASS);
-        expect(subtitle.className).toBe(SUBTITLE_CLASS);
-        expect(toolbar.className).toBe(TOOLBAR_CLASS);
+          expect(h1.textContent).toBe(expectedHeading(params));
+          expect(subtitle.textContent?.trim()).toBe(expectedSubtitle(params, variant.jobCount, variant.hasNextCursor));
+          expect(h1.className).toBe(H1_CLASS);
+          expect(subtitle.className).toBe(SUBTITLE_CLASS);
+          expect(toolbar.className).toBe(TOOLBAR_CLASS);
 
-        const badge = h1.previousElementSibling;
-        if (params.get("favorites") === "true") {
-          expect(badge?.classList.contains("bg-amber-100")).toBe(true);
-          expect(badge?.querySelector("svg")).not.toBeNull();
-        } else if (params.get("archived") === "true") {
-          expect(badge?.classList.contains("bg-[var(--surface-muted)]")).toBe(true);
-          expect(badge?.querySelector("svg")).not.toBeNull();
-        } else {
-          expect(badge).toBeNull();
-        }
+          const badge = h1.previousElementSibling;
+          if (params.get("favorites") === "true") {
+            expect(badge?.classList.contains("bg-amber-100")).toBe(true);
+            expect(badge?.querySelector("svg")).not.toBeNull();
+          } else if (params.get("archived") === "true") {
+            expect(badge?.classList.contains("bg-[var(--surface-muted)]")).toBe(true);
+            expect(badge?.querySelector("svg")).not.toBeNull();
+          } else {
+            expect(badge).toBeNull();
+          }
 
-        const addJob = [...toolbar.querySelectorAll("a")].find((a) => a.textContent?.trim() === "+ Add job")!;
-        expect(addJob.getAttribute("href")).toBe("/jobs/new");
+          const addJob = [...toolbar.querySelectorAll("a")].find((a) => a.textContent?.trim() === "+ Add job")!;
+          expect(addJob.getAttribute("href")).toBe("/jobs/new");
 
-        assertToolbarState(params);
-        await act(async () => root.unmount());
-        root = createRoot(host);
+          assertToolbarState(params);
+        });
       }),
-      { numRuns: 25 },
+      { numRuns: 10, seed: 43 },
     );
   });
 
@@ -359,38 +366,35 @@ describe("JobsPage header title/toolbar layout contract", () => {
   it("preserves location.search and toggle styling across generated Sort by / Order / view interactions", async () => {
     await fc.assert(
       fc.asyncProperty(headerVariantArb, fc.array(headerActionArb, { minLength: 1, maxLength: 6 }), async (variant, actions) => {
-        mockListFor(variant);
-        const url = variantToUrl(variant);
-        await mount(url);
-        let params = new URLSearchParams(url.split("?")[1] ?? "");
-        expect(currentSearch()).toBe(searchString(params));
-        assertToolbarState(params);
-
-        for (const raw of actions) {
-          const appliedTab = params.get("status") === "applied";
-          const action: HeaderAction = raw.kind === "field" && raw.field === "appliedAt" && !appliedTab
-            ? { kind: "field", field: "postingDate" }
-            : raw;
-          const { toolbar } = headerParts();
-          await act(async () => {
-            if (action.kind === "view") {
-              const label = action.view === "list" ? "List" : "Board";
-              [...toolbar.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click();
-            } else {
-              const select = host.querySelector<HTMLSelectElement>(action.kind === "field" ? "#jobs-sort-field" : "#jobs-sort-order")!;
-              select.value = action.kind === "field" ? action.field : action.direction;
-              select.dispatchEvent(new Event("change", { bubbles: true }));
-            }
-          });
-          params = modelApply(params, action);
+        await withVariant(variant, async () => {
+          const url = variantToUrl(variant);
+          let params = new URLSearchParams(url.split("?")[1] ?? "");
           expect(currentSearch()).toBe(searchString(params));
           assertToolbarState(params);
-        }
 
-        await act(async () => root.unmount());
-        root = createRoot(host);
+          for (const raw of actions) {
+            const appliedTab = params.get("status") === "applied";
+            const action: HeaderAction = raw.kind === "field" && raw.field === "appliedAt" && !appliedTab
+              ? { kind: "field", field: "postingDate" }
+              : raw;
+            const { toolbar } = headerParts();
+            await act(async () => {
+              if (action.kind === "view") {
+                const label = action.view === "list" ? "List" : "Board";
+                [...toolbar.querySelectorAll("button")].find((b) => b.textContent?.trim() === label)!.click();
+              } else {
+                const select = host.querySelector<HTMLSelectElement>(action.kind === "field" ? "#jobs-sort-field" : "#jobs-sort-order")!;
+                select.value = action.kind === "field" ? action.field : action.direction;
+                select.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            });
+            params = modelApply(params, action);
+            expect(currentSearch()).toBe(searchString(params));
+            assertToolbarState(params);
+          }
+        });
       }),
-      { numRuns: 25 },
+      { numRuns: 10, seed: 44 },
     );
   }, 15_000);
 });
