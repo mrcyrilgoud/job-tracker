@@ -8,7 +8,7 @@ This is a **Tauri 2** desktop app:
 
 Do not reintroduce a Next.js or Node server stack. Prefer Rust for backend logic and the desktop Vite app for UI.
 
-There is **no** Job Tracker MCP server and **no** in-app LLM/chat. External agents (Cursor, Claude Code, Grok Bot via local Shell, scripts) automate through the **CLI only**.
+There is **no** Job Tracker MCP server and **no** in-app LLM/chat. External agents (Cursor, Claude Code, Grok Bot via local Shell, scripts) use the **CLI** for pipeline automation. Agents may also drive the Tauri WebView for UI testing.
 
 ## Agent ops (CLI contract)
 
@@ -84,6 +84,6 @@ On ordinary non-JSON, non-quiet commands, each unreported `Backfill_Conflict` is
 
 - No localhost HTTP API, Unix socket, or MCP for Job Tracker today
 - Do not reintroduce a Node/Next server so agents can `fetch` the DB
-- GUI path is Tauri `invoke` only (`desktop/src/lib/api.ts`); agents should not try to drive the WebView
+- The GUI uses Tauri `invoke` (`desktop/src/lib/api.ts`). Agents may interact with the Tauri WebView to test UI behavior and appearance; use the CLI for pipeline automation.
 
 Handlers live in `src-tauri/src/cli/` and call the same services as Tauri IPC, so CLI mutations also refresh the CSV mirror.
