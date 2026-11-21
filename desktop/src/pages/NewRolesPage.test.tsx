@@ -162,6 +162,51 @@ describe("NewRolesPage", () => {
     expect(host.textContent).toContain("Your watches are up to date. No new matches found.");
   });
 
+  it("keeps controls available when the server returns no search matches", async () => {
+    apiMocks.listWatchRoles.mockImplementation(async (filters: { search?: string }) =>
+      filters.search ? [] : [role("role-1")],
+    );
+    await mount("/new-roles?search=missing");
+
+    expect(host.textContent).toContain("No new roles match these filters");
+    expect(host.textContent).not.toContain("Your watches are up to date");
+    expect(host.querySelector<HTMLInputElement>('[aria-label="Search new roles"]')?.value).toBe("missing");
+    await act(async () => {
+      button("Clear filters")?.click();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Software Engineer role-1");
+    expect(host.querySelector('[data-testid="route-search"]')?.textContent).toBe("");
+  });
+
+  it("preserves the selected company when another filter excludes its roles", async () => {
+    const first = role("role-1", { companyId: "company-1", postingState: "active" });
+    const second = role("role-2", { companyId: "company-2", postingState: "inactive" });
+    second.companyName = "Acme";
+    apiMocks.listWatchRoles.mockImplementation(async (filters: { postingState?: string }) =>
+      filters.postingState === "inactive" ? [second] : [first, second],
+    );
+    await mount("/new-roles?companyId=company-1");
+    await act(async () => { button("Filters")?.click(); });
+    await act(async () => {
+      changeSelect(host.querySelector<HTMLSelectElement>("#new-roles-posting-state")!, "inactive");
+      button("Apply")?.click();
+      await Promise.resolve();
+    });
+
+    expect(host.querySelector('[data-testid="route-search"]')?.textContent).toContain("companyId=company-1");
+    expect(host.querySelector<HTMLSelectElement>('[aria-label="Filter by company"]')?.value).toBe("company-1");
+    expect(host.textContent).toContain("No new roles match these filters");
+    await act(async () => { host.querySelector<HTMLButtonElement>('button[aria-label^="Filters"]')?.click(); });
+    await act(async () => {
+      changeSelect(host.querySelector<HTMLSelectElement>("#new-roles-posting-state")!, "");
+      button("Apply")?.click();
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("Software Engineer role-1");
+    expect(host.textContent).not.toContain("Software Engineer role-2");
+  });
+
   it("offers retry after an initial load error", async () => {
     apiMocks.listWatchRoles
       .mockRejectedValueOnce(new Error("Watch roles unavailable"))
@@ -322,7 +367,7 @@ describe("NewRolesPage", () => {
     expect(host.querySelector('[data-testid="route-search"]')?.textContent).toContain("salaryMax=170000");
   });
 
-  it("resets a company filter when triage removes its final queued role", async () => {
+  it("preserves a company filter when triage removes its final queued role", async () => {
     apiMocks.listWatchRoles
       .mockResolvedValueOnce([role("role-1", { companyId: "company-1" })])
       .mockResolvedValueOnce([role("role-2", { companyId: "company-2" })]);
@@ -335,9 +380,9 @@ describe("NewRolesPage", () => {
     });
 
     expect(apiMocks.approveWatchJob).toHaveBeenCalledExactlyOnceWith("role-1");
-    expect(host.textContent).toContain("Software Engineer role-2");
+    expect(host.textContent).toContain("No new roles match these filters");
     expect(host.querySelector('[data-testid="route-search"]')?.textContent).toContain("search=Software");
     expect(host.querySelector('[data-testid="route-search"]')?.textContent).toContain("groupBy=company");
-    expect(host.querySelector('[data-testid="route-search"]')?.textContent).not.toContain("companyId=");
+    expect(host.querySelector('[data-testid="route-search"]')?.textContent).toContain("companyId=company-1");
   });
 });

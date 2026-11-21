@@ -104,12 +104,10 @@ export function NewRolesInbox({
   }, [filterPopoverOpen]);
 
   const companyOptions = useMemo(() => newRolesCompanyOptions(roles), [roles]);
-
-  useEffect(() => {
-    if (filters.companyId && !companyOptions.some((company) => company.id === filters.companyId)) {
-      updateParams({ companyId: null }, true);
-    }
-  }, [companyOptions, filters.companyId, updateParams]);
+  const companyNames = useRef(new Map<string, string>());
+  for (const company of companyOptions) companyNames.current.set(company.id, company.name);
+  const selectedCompanyMissing = filters.companyId &&
+    !companyOptions.some((company) => company.id === filters.companyId);
 
   const filteredRoles = useMemo(
     () => filterNewRoles(roles, { ...filters, search: searchDraft.trim() }),
@@ -176,7 +174,7 @@ export function NewRolesInbox({
 
   return (
     <section className="card p-5 sm:p-6">
-      {roles.length === 0 ? (
+      {roles.length === 0 && !hasActiveFilters ? (
         <p className="text-sm text-[var(--muted)]">
           Your watches are up to date. No new matches found.
         </p>
@@ -199,6 +197,9 @@ export function NewRolesInbox({
               className="field w-full sm:w-auto sm:min-w-44"
             >
               <option value="">All companies</option>
+              {selectedCompanyMissing ? (
+                <option value={filters.companyId}>{companyNames.current.get(filters.companyId) ?? "Selected company"}</option>
+              ) : null}
               {companyOptions.map((company) => (
                 <option key={company.id} value={company.id}>{company.name}</option>
               ))}
