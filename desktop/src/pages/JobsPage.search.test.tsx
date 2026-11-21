@@ -183,6 +183,63 @@ describe("JobsPage live search suggestions", () => {
     expect(apiMocks.listCompanies).toHaveBeenCalledTimes(companyCalls);
   });
 
+  it("clears a live search from the empty state and restores jobs", async () => {
+    apiMocks.listJobsPage.mockImplementation(async (filters?: { search?: string }) => ({
+      jobs: filters?.search ? [] : [makeJob("sandbox-role", "Software Engineer, Sandboxing")],
+      nextCursor: null,
+    }));
+    await mount();
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]')!;
+    await act(async () => {
+      typeInto(input, "no matches");
+      await vi.advanceTimersByTimeAsync(250);
+      await Promise.resolve();
+    });
+    expect(host.textContent).toContain("No matching jobs");
+    const clear = [...host.querySelectorAll<HTMLAnchorElement>("a")]
+      .find((link) => link.textContent?.trim() === "Clear filters")!;
+    await act(async () => {
+      clear.click();
+      await vi.advanceTimersByTimeAsync(250);
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("");
+    expect(host.textContent).toContain("Software Engineer, Sandboxing");
+    expect(apiMocks.listJobsPage.mock.calls.at(-1)?.[0]?.search).toBeUndefined();
+  });
+
+  it("clears a live search from the filter popover on the root route", async () => {
+    await mount();
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]')!;
+    await act(async () => {
+      typeInto(input, "sandbox");
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Filters"]')!.click());
+    await act(async () => {
+      [...host.querySelectorAll<HTMLAnchorElement>('[role="dialog"] a')]
+        .find((link) => link.textContent?.trim() === "Clear all")!.click();
+      await vi.advanceTimersByTimeAsync(250);
+      await Promise.resolve();
+    });
+    expect(input.value).toBe("");
+    expect(apiMocks.listJobsPage.mock.calls.at(-1)?.[0]?.search).toBeUndefined();
+  });
+
+  it("gives job text its own row and lets the score controls wrap", async () => {
+    await mount();
+    const card = [...host.querySelectorAll<HTMLAnchorElement>('ul.space-y-3 > li > a')]
+      .find((link) => link.textContent?.includes("Software Engineer, Sandboxing"))!;
+    const title = [...card.querySelectorAll("p")].find((item) => item.textContent === "Software Engineer, Sandboxing")!;
+    const score = card.querySelector<HTMLSelectElement>('select[id^="appeal-"]')!;
+    const controls = score.closest<HTMLDivElement>("div.flex-wrap")!;
+    expect(controls).not.toBeNull();
+    expect(controls.classList.contains("w-full")).toBe(true);
+    expect(controls.classList.contains("shrink-0")).toBe(false);
+    expect(controls.contains(title)).toBe(false);
+    expect(controls.parentElement?.classList.contains("flex-col")).toBe(true);
+  });
+
   it("does not fetch watch discoveries on the Jobs page", async () => {
     await mount();
 

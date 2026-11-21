@@ -849,6 +849,15 @@ export function JobsPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [deleteConfirmation, deleting]);
 
+  function clearAllFilters() {
+    setLiveSearch("");
+    setAppliedSearch("");
+    setFilterDraft(filterDraftFromUrl(null, null, null, null, new URLSearchParams()));
+    setFilterError(null);
+    setSearchMenuOpen(false);
+    setFilterPopoverOpen(false);
+  }
+
   function setView(nextView: "list" | "board") {
     const next = new URLSearchParams(searchParams);
     next.set("view", nextView);
@@ -1516,7 +1525,7 @@ export function JobsPage() {
                         <Link
                           to="/"
                           className="btn btn-ghost btn-sm"
-                          onClick={() => setFilterPopoverOpen(false)}
+                          onClick={clearAllFilters}
                         >
                           Clear all
                         </Link>
@@ -1678,7 +1687,7 @@ export function JobsPage() {
                   <p className="text-sm text-[var(--muted)]">
                     Try adjusting your search or clearing active filters.
                   </p>
-                  <Link to="/" className="btn btn-secondary mt-1">
+                  <Link to="/" className="btn btn-secondary mt-1" onClick={clearAllFilters}>
                     Clear filters
                   </Link>
                 </>
@@ -1750,8 +1759,8 @@ export function JobsPage() {
                         isArchivedFilter ? "archived-job-card pl-12" : ""
                       } ${selected ? "is-selected" : ""}`}
                     >
-                      <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
-                        <div className="space-y-2">
+                      <div className="flex min-w-0 flex-col gap-3">
+                        <div className="min-w-0 space-y-2">
                           <div className="flex flex-wrap items-center gap-2">
                             {job.status !== "archived" ? (
                               <StatusQuickChange
@@ -1776,7 +1785,7 @@ export function JobsPage() {
                               </span>
                             ) : null}
                           </div>
-                          <p className="font-display text-lg font-medium leading-snug">{job.title}</p>
+                          <p className="break-words font-display text-lg font-medium leading-snug">{job.title}</p>
                           <p className="text-sm text-[var(--muted)]">
                             {companyName}
                             {job.appliedAt
@@ -1787,7 +1796,7 @@ export function JobsPage() {
                           </p>
                           {source ? <p className="text-xs text-[var(--faint)]">{source}</p> : null}
                         </div>
-                        <div className="flex flex-wrap items-center gap-2 shrink-0 self-start md:self-auto">
+                        <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
                           <div
                             className="flex items-center gap-1.5"
                             onMouseDown={(event) => event.stopPropagation()}
