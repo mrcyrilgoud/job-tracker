@@ -2,6 +2,7 @@ pub mod args;
 pub mod handlers;
 pub mod importer;
 pub mod output;
+pub mod project;
 
 use std::io::IsTerminal;
 
@@ -57,6 +58,36 @@ fn open_cli_connection(paths: &DataPaths) -> AppResult<Connection> {
     Ok(conn)
 }
 
+/// Exit status for a CLI failure. `jt exists` uses 2 so exit 1 stays reserved
+/// for "at least one URL is not tracked". Every other command keeps exit 1.
+pub const EXISTS_CHECK_FAILED_EXIT_CODE: i32 = 2;
+
+pub fn cli_failure_exit_code(exists_command: bool) -> i32 {
+    if exists_command {
+        EXISTS_CHECK_FAILED_EXIT_CODE
+    } else {
+        1
+    }
+}
+
+/// Open an existing database without creating directories, migrating, or
+/// writing. `jt exists` is a read-only check against the database the user
+/// already has.
+fn open_cli_readonly_connection(paths: &DataPaths) -> AppResult<Connection> {
+    if !paths.db_path.is_file() {
+        return Err(crate::error::AppError::from(format!(
+            "database not found at {} (jt exists is read-only and does not create a database).\n  \
+             jt exists \"https://example.com/jobs/1\" --data-dir <path> --json",
+            paths.db_path.display()
+        )));
+    }
+    let conn =
+        Connection::open_with_flags(&paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(conn)
+}
+
 fn open_cli_connection_for_command(
     paths: &DataPaths,
     json: bool,
@@ -69,7 +100,7 @@ fn open_cli_connection_for_command(
     Ok(conn)
 }
 
-pub async fn run_cli(cli: Cli) -> AppResult<()> {
+pub async fn run_cli(cli: Cli) -> AppResult<i32> {
     let paths = if let Some(dir) = cli.data_dir {
         DataPaths::from_data_dir(dir)
     } else {
@@ -91,7 +122,8 @@ pub async fn run_cli(cli: Cli) -> AppResult<()> {
                 )));
             }
         }
-        return handlers::handle_sync(&paths, json, quiet).await;
+        handlers::handle_sync(&paths, json, quiet).await?;
+        return Ok(0);
     }
 
     let command = match cli.command {
@@ -112,6 +144,11 @@ pub async fn run_cli(cli: Cli) -> AppResult<()> {
                 limit: None,
                 min_company_stability: None,
                 min_employment_stability: None,
+                updated_since: None,
+                projection: args::ProjectionArgs {
+                    fields: Vec::new(),
+                    compact: false,
+                },
             })
         }
     };
@@ -125,7 +162,7 @@ pub async fn run_cli(cli: Cli) -> AppResult<()> {
         let file = importer::read_score_file(&import_args.path)?;
         let conn = open_cli_connection_for_command(&paths, json, quiet)?;
         handlers::handle_score_import(&conn, &paths, file, import_args.yes, json, quiet)?;
-        return Ok(());
+        return Ok(0);
     }
 
     match command {
@@ -136,6 +173,13 @@ pub async fn run_cli(cli: Cli) -> AppResult<()> {
         Commands::Get(args) => {
             let conn = open_cli_connection_for_command(&paths, json, quiet)?;
             handlers::handle_get(&conn, args, json)?;
+        }
+        Commands::Exists(args) => {
+            let conn = open_cli_readonly_connection(&paths)?;
+            let code = handlers::handle_exists(&conn, args, json)?;
+            if code != 0 {
+                return Ok(code);
+            }
         }
         Commands::Add(args) => {
             let mut conn = open_cli_connection_for_command(&paths, json, quiet)?;
@@ -173,7 +217,7 @@ pub async fn run_cli(cli: Cli) -> AppResult<()> {
         Commands::Scores(_) => unreachable!("score import is handled before command dispatch"),
     }
 
-    Ok(())
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -197,6 +241,154 @@ mod tests {
             }
             _ => panic!("Expected List command"),
         }
+    }
+
+    #[test]
+    fn parses_list_compact_and_fields_and_updated_since() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "list",
+            "--json",
+            "--compact",
+            "--updated-since",
+            "2026-11-01",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::List(args)) => {
+                assert!(args.projection.compact);
+                assert_eq!(args.updated_since.as_deref(), Some("2026-11-01"));
+                assert!(args.projection.fields.is_empty());
+            }
+            _ => panic!("Expected List command"),
+        }
+
+        let fields = Cli::try_parse_from([
+            "job-tracker",
+            "list",
+            "--fields",
+            "id,canonicalUrl,appeal",
+            "--json",
+        ])
+        .unwrap();
+        match fields.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(
+                    args.projection.fields,
+                    vec![
+                        "id".to_string(),
+                        "canonicalUrl".to_string(),
+                        "appeal".to_string()
+                    ]
+                );
+                assert!(!args.projection.compact);
+            }
+            _ => panic!("Expected List command"),
+        }
+    }
+    #[test]
+    fn projection_help_lists_compact_preset_keys() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        for sub in ["list", "get"] {
+            let help = cmd
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(help.contains("--compact"), "{sub} help missing --compact");
+            assert!(help.contains("--fields"), "{sub} help missing --fields");
+            for key in [
+                "companyName",
+                "canonicalUrl",
+                "applicationEase",
+                "companyStability",
+                "employmentStability",
+                "updatedAt",
+            ] {
+                assert!(help.contains(key), "{sub} help missing preset key {key}");
+            }
+        }
+        // watches list: compact keys + --full + --updated-since.
+        let watches_help = cmd
+            .find_subcommand_mut("watches")
+            .unwrap()
+            .find_subcommand_mut("list")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(watches_help.contains("--full"));
+        assert!(watches_help.contains("--compact"));
+        assert!(watches_help.contains("--updated-since"));
+        assert!(watches_help.contains("watchDisposition"));
+    }
+
+    #[test]
+    fn parses_get_projection_flags() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "get",
+            "job_123",
+            "--json",
+            "--fields",
+            "id,title",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Get(args)) => {
+                assert_eq!(args.target, "job_123");
+                assert_eq!(
+                    args.projection.fields,
+                    vec!["id".to_string(), "title".to_string()]
+                );
+            }
+            _ => panic!("Expected Get command"),
+        }
+    }
+
+    #[test]
+    fn parses_watch_list_full_and_compact_conflict() {
+        let full = Cli::try_parse_from([
+            "job-tracker",
+            "watches",
+            "list",
+            "--json",
+            "--full",
+            "--updated-since",
+            "2026-11-01T00:00:00Z",
+        ])
+        .unwrap();
+        match full.command {
+            Some(Commands::Watches(WatchesArgs {
+                command: Some(WatchCommands::List(args)),
+            })) => {
+                assert!(args.full);
+                assert!(!args.projection.compact);
+                assert_eq!(args.updated_since.as_deref(), Some("2026-11-01T00:00:00Z"));
+            }
+            _ => panic!("Expected watches list command"),
+        }
+
+        // --full conflicts with both --compact and --fields.
+        assert!(Cli::try_parse_from([
+            "job-tracker",
+            "watches",
+            "list",
+            "--json",
+            "--full",
+            "--compact",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "job-tracker",
+            "watches",
+            "list",
+            "--json",
+            "--full",
+            "--fields",
+            "id",
+        ])
+        .is_err());
     }
 
     #[test]
@@ -601,6 +793,11 @@ mod tests {
             limit: None,
             min_company_stability: None,
             min_employment_stability: None,
+            updated_since: None,
+            projection: ProjectionArgs {
+                fields: Vec::new(),
+                compact: false,
+            },
         };
         let search_results = crate::jobs::service::list_jobs(
             &conn,
@@ -1666,6 +1863,349 @@ mod tests {
         assert!(output.contains("Score import plan (dry run):"));
         assert!(output.contains("Conflicts (1):"));
         assert!(output.contains("[2] Acme entry: Acme: duplicate entries"));
+    }
+
+    fn exists_db() -> (tempfile::TempDir, DataPaths, Connection) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp_dir.path().join("data"));
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        migrate::migrate(&conn).unwrap();
+        (temp_dir, paths, conn)
+    }
+
+    fn set_status(conn: &Connection, id: &str, status: &str) {
+        conn.execute(
+            "UPDATE jobs SET status = ?1 WHERE id = ?2",
+            rusqlite::params![status, id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn parses_exists_args() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "--json",
+            "exists",
+            "https://example.com/a",
+            "https://example.com/b",
+            "--stdin",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        match cli.command {
+            Some(Commands::Exists(args)) => {
+                assert_eq!(
+                    args.urls,
+                    vec![
+                        "https://example.com/a".to_string(),
+                        "https://example.com/b".to_string()
+                    ]
+                );
+                assert!(args.stdin);
+            }
+            _ => panic!("Expected Exists command"),
+        }
+    }
+
+    #[test]
+    fn exists_help_documents_examples_and_exit_codes() {
+        use clap::CommandFactory;
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("exists")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("Examples:"));
+        assert!(help.contains("jt exists \"https://boards.greenhouse.io/stripe/jobs/123\" --json"));
+        assert!(help.contains("--stdin"));
+        assert!(help.contains("Exit status"));
+        assert!(help.contains("archived"));
+        assert!(help.contains("read-only"));
+    }
+
+    #[test]
+    fn collect_exists_urls_trims_positionals_and_skips_blank_stdin_lines() {
+        let urls = handlers::collect_exists_urls(
+            &["  https://example.com/a  ".to_string()],
+            Some("\nhttps://example.com/b/\n\n  https://example.com/c  \n"),
+        )
+        .unwrap();
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/a".to_string(),
+                "https://example.com/b/".to_string(),
+                "https://example.com/c".to_string(),
+            ]
+        );
+        assert!(handlers::collect_exists_urls(&[], None).is_err());
+        assert!(handlers::collect_exists_urls(&[String::new()], None).is_err());
+        assert!(handlers::collect_exists_urls(&[], Some("\n  \n")).is_err());
+    }
+
+    #[test]
+    fn exists_matches_canonical_url_including_archived_and_closed() {
+        let (_temp, _paths, conn) = exists_db();
+        let stored = "https://jobs.example.com/role/design";
+        let id = insert_job(&conn, stored, "Design");
+        let variant = "https://Jobs.Example.com/role/design/?utm_source=x&gh_src=y#frag";
+        let trailing = "https://jobs.example.com/role/design/";
+
+        let hit = handlers::lookup_url_exists(&conn, variant).unwrap();
+        assert!(hit.exists);
+        assert_eq!(hit.id.as_deref(), Some(id.as_str()));
+        assert_eq!(hit.status.as_deref(), Some("wishlist"));
+        assert_eq!(hit.canonical_url.as_deref(), Some(stored));
+        assert_eq!(hit.url, variant);
+        assert_eq!(handlers::resolve_target_job_id(&conn, variant).unwrap(), id);
+        assert_eq!(
+            handlers::lookup_url_exists(&conn, trailing)
+                .unwrap()
+                .id
+                .as_deref(),
+            Some(id.as_str())
+        );
+
+        set_status(&conn, &id, "closed");
+        assert_eq!(
+            handlers::lookup_url_exists(&conn, stored)
+                .unwrap()
+                .status
+                .as_deref(),
+            Some("closed")
+        );
+
+        let archived_url = "https://jobs.example.com/role/archived";
+        let archived_id = insert_job(&conn, archived_url, "Archived role");
+        set_status(&conn, &archived_id, "archived");
+        let archived = handlers::lookup_url_exists(&conn, archived_url).unwrap();
+        assert!(archived.exists);
+        assert_eq!(archived.status.as_deref(), Some("archived"));
+        assert_eq!(archived.id.as_deref(), Some(archived_id.as_str()));
+    }
+
+    #[test]
+    fn exists_reports_missing_urls_and_falls_back_to_exact_raw_url() {
+        let (_temp, _paths, conn) = exists_db();
+        let missing = handlers::lookup_url_exists(&conn, "https://example.com/missing").unwrap();
+        assert!(!missing.exists);
+        assert_eq!(
+            missing.canonical_url.as_deref(),
+            Some("https://example.com/missing")
+        );
+        assert!(missing.id.is_none());
+        assert!(missing.status.is_none());
+        let missing_json = serde_json::to_value(&missing).unwrap();
+        assert!(missing_json.get("id").is_none());
+        assert!(missing_json.get("status").is_none());
+        assert_eq!(missing_json["exists"], false);
+        assert_eq!(missing_json["url"], "https://example.com/missing");
+
+        let unparsed = handlers::lookup_url_exists(&conn, "not a url").unwrap();
+        assert!(!unparsed.exists);
+        assert!(unparsed.canonical_url.is_none());
+        assert_eq!(
+            handlers::format_exists_line(&unparsed),
+            "not a url not-found"
+        );
+
+        let raw = "https://example.com/jobs/1";
+        let id = insert_job(&conn, raw, "Role");
+        conn.execute(
+            "UPDATE jobs SET canonical_url = ?1 WHERE id = ?2",
+            rusqlite::params!["https://example.com/jobs/legacy", id],
+        )
+        .unwrap();
+        let hit = handlers::lookup_url_exists(&conn, raw).unwrap();
+        assert!(hit.exists);
+        assert_eq!(hit.id.as_deref(), Some(id.as_str()));
+        assert_eq!(
+            hit.canonical_url.as_deref(),
+            Some("https://example.com/jobs/legacy")
+        );
+        assert_eq!(
+            handlers::format_exists_line(&hit),
+            format!("{raw} found {id} wishlist canonical=https://example.com/jobs/legacy")
+        );
+        let favorite: i64 = conn
+            .query_row(
+                "SELECT is_favorite FROM jobs WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(favorite, 0);
+    }
+
+    #[test]
+    fn exists_multiple_urls_keep_order_and_shape_json() {
+        let (_temp, _paths, conn) = exists_db();
+        let found_url = "https://example.com/jobs/found";
+        let id = insert_job(&conn, found_url, "Found");
+        let missing_url = "https://example.com/jobs/missing";
+        let results = vec![
+            handlers::lookup_url_exists(&conn, found_url).unwrap(),
+            handlers::lookup_url_exists(&conn, missing_url).unwrap(),
+        ];
+        assert_eq!(results[0].id.as_deref(), Some(id.as_str()));
+        assert!(!results[1].exists);
+        assert_eq!(handlers::exists_status_code(&results), 1);
+        assert_eq!(handlers::exists_status_code(&results[..1]), 0);
+
+        let one = handlers::exists_json_value(&results[..1]).unwrap();
+        assert!(one.is_object());
+        assert_eq!(one["exists"], true);
+        assert_eq!(one["id"], id);
+        assert_eq!(one["status"], "wishlist");
+        assert_eq!(one["canonicalUrl"], found_url);
+
+        let many = handlers::exists_json_value(&results).unwrap();
+        assert!(many.is_array());
+        assert_eq!(many.as_array().unwrap().len(), 2);
+        assert_eq!(many[0]["exists"], true);
+        assert_eq!(many[1]["exists"], false);
+        assert!(many[1].get("id").is_none());
+    }
+
+    #[test]
+    fn exists_ambiguous_raw_url_is_an_error() {
+        let (_temp, _paths, conn) = exists_db();
+        let first = insert_job(&conn, "https://example.com/jobs/a", "A");
+        let second = insert_job(&conn, "https://example.com/jobs/b", "B");
+        let shared = "https://example.com/jobs/same";
+        conn.execute(
+            "UPDATE jobs SET url = ?1, canonical_url = ?2 WHERE id = ?3",
+            rusqlite::params![shared, "https://example.com/jobs/canon-a", first],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE jobs SET url = ?1, canonical_url = ?2 WHERE id = ?3",
+            rusqlite::params![shared, "https://example.com/jobs/canon-b", second],
+        )
+        .unwrap();
+        let err = handlers::lookup_url_exists(&conn, shared).unwrap_err();
+        assert!(err.to_string().contains("ambiguous"));
+        assert!(err.to_string().contains(&first));
+        assert!(err.to_string().contains(&second));
+        assert_eq!(super::cli_failure_exit_code(true), 2);
+        assert_eq!(super::cli_failure_exit_code(false), 1);
+    }
+
+    #[tokio::test]
+    async fn exists_exit_codes_are_zero_when_found_and_one_when_any_is_missing() {
+        let (_temp, paths, conn) = exists_db();
+        let found = "https://example.com/jobs/found";
+        insert_job(&conn, found, "Found");
+        drop(conn);
+
+        let data_dir = paths.data_dir.to_str().unwrap();
+        let found_cli = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            data_dir,
+            "--json",
+            "exists",
+            found,
+        ])
+        .unwrap();
+        assert_eq!(super::run_cli(found_cli).await.unwrap(), 0);
+
+        let mixed_cli = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            data_dir,
+            "--json",
+            "exists",
+            found,
+            "https://example.com/jobs/missing",
+        ])
+        .unwrap();
+        assert_eq!(super::run_cli(mixed_cli).await.unwrap(), 1);
+
+        let unparsed_cli =
+            Cli::try_parse_from(["job-tracker", "--data-dir", data_dir, "exists", "not a url"])
+                .unwrap();
+        assert_eq!(super::run_cli(unparsed_cli).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn exists_is_read_only_and_does_not_create_a_missing_database() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing = temp_dir.path().join("missing-data");
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            missing.to_str().unwrap(),
+            "exists",
+            "https://example.com/jobs/1",
+        ])
+        .unwrap();
+        let err = super::run_cli(cli).await.unwrap_err();
+        assert!(err.to_string().contains("read-only"));
+        assert!(!missing.exists());
+
+        let (_temp, paths, conn) = exists_db();
+        std::fs::remove_dir_all(&paths.documents_dir).unwrap();
+        let url = "https://example.com/jobs/readonly";
+        let id = insert_job(&conn, url, "Readonly");
+        conn.execute(
+            "INSERT INTO company_stability_backfill_conflicts
+             (company_id, company_name, values_json, reported, created_at)
+             VALUES ('conflict-id', 'Acme', '[1,5]', 0, ?1)",
+            [crate::util::now_iso()],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let db_before = std::fs::read(&paths.db_path).unwrap();
+        let wal_path = {
+            let mut name = paths.db_path.as_os_str().to_os_string();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
+        let wal_before = std::fs::read(&wal_path).ok();
+
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            paths.data_dir.to_str().unwrap(),
+            "exists",
+            url,
+        ])
+        .unwrap();
+        assert_eq!(super::run_cli(cli).await.unwrap(), 0);
+        assert_eq!(std::fs::read(&paths.db_path).unwrap(), db_before);
+        assert_eq!(std::fs::read(&wal_path).ok(), wal_before);
+        assert!(!paths.jobs_csv_path.exists());
+        assert!(!paths.documents_dir.exists());
+
+        let readonly = super::open_cli_readonly_connection(&paths).unwrap();
+        let write = readonly.execute(
+            "UPDATE jobs SET notes = 'touched' WHERE id = ?1",
+            [id.as_str()],
+        );
+        assert!(write.is_err());
+        let reported: i64 = readonly
+            .query_row(
+                "SELECT reported FROM company_stability_backfill_conflicts WHERE company_id = 'conflict-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(reported, 0);
+        let favorite: i64 = readonly
+            .query_row(
+                "SELECT is_favorite FROM jobs WHERE id = ?1",
+                [id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(favorite, 0);
     }
 }
 

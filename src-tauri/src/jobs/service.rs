@@ -439,6 +439,9 @@ pub struct JobFilters {
     /// Minimum employment stability for the job's company. Unscored companies are excluded.
     /// Callers validate 1–5 before constructing filters.
     pub min_employment_stability: Option<i64>,
+    /// Lower bound on `jobs.updated_at` (`j.updated_at >= ?`). Already normalized
+    /// by the caller: a date-only value becomes a start-of-day boundary string.
+    pub updated_since: Option<String>,
     /// Optional row cap applied as `LIMIT ?` — used to cap watch-preview fetches.
     pub limit: Option<usize>,
 }
@@ -806,6 +809,34 @@ pub fn validate_date_range(from: Option<&str>, to: Option<&str>) -> AppResult<()
     Ok(())
 }
 
+/// Normalize an `--updated-since` value into a string-comparable lower bound for
+/// `jobs.updated_at`. Accepts either a `YYYY-MM-DD` calendar date (mapped to the
+/// start-of-day boundary, consistent with `date_from_boundary`) or an ISO-8601
+/// datetime (`2026-11-01T00:00:00Z` / `...-08:00`). Any other value is rejected
+/// by name so the CLI can exit nonzero and print no rows.
+pub fn parse_updated_since_bound(raw: &str) -> AppResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::from(
+            "Invalid --updated-since '': expected a YYYY-MM-DD date or an ISO-8601 datetime",
+        ));
+    }
+    // Date-only: use the bare date as a start-of-day boundary (it sorts at or
+    // before any same-day ISO timestamp, and equals a bare-date stored value).
+    if is_valid_calendar_date(trimmed) {
+        return Ok(date_from_boundary(trimmed));
+    }
+    // Full ISO-8601 datetime with an offset or `Z`. Keep the caller's exact
+    // string so it stays byte-comparable with stored timestamps.
+    if chrono::DateTime::parse_from_rfc3339(trimmed).is_ok() {
+        return Ok(trimmed.to_string());
+    }
+    Err(AppError::from(format!(
+        "Invalid --updated-since '{trimmed}': expected a YYYY-MM-DD date or an ISO-8601 datetime \
+         (for example 2026-11-01 or 2026-11-01T00:00:00Z)"
+    )))
+}
+
 /// Fixed set of remote-indicator terms, matched case-insensitively as
 /// substrings of `location` for the `remoteOnly`/`onsiteOnly` modes.
 const REMOTE_TERMS: [&str; 4] = ["remote", "anywhere", "work from home", "wfh"];
@@ -881,6 +912,13 @@ fn append_job_filters(
     if let Some(minimum) = filters.min_employment_stability {
         sql.push_str(" AND c.employment_stability IS NOT NULL AND c.employment_stability >= ?");
         values.push(Box::new(minimum));
+    }
+    // Updated_Since lower bound (Req 3.2): `j.updated_at >= ?`. The bound string
+    // is precomputed/validated by the caller (date-only becomes a start-of-day
+    // boundary) and bound as a param; only the static placeholder reaches SQL.
+    if let Some(bound) = &filters.updated_since {
+        sql.push_str(" AND j.updated_at >= ?");
+        values.push(Box::new(bound.clone()));
     }
     if filters.new_from_watch == Some(true) {
         sql.push_str(" AND j.is_new_from_watch = 1");

@@ -1,15 +1,16 @@
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::cli::args::{
-    AddArgs, DeleteArgs, DescriptionArgs, GetArgs, ListArgs, NoteArgs, UpdateArgs, WatchCommands,
-    WatchListArgs,
+    AddArgs, DeleteArgs, DescriptionArgs, ExistsArgs, GetArgs, ListArgs, NoteArgs, UpdateArgs,
+    WatchCommands, WatchListArgs,
 };
 use crate::cli::importer::{apply_import, format_summary, plan_import, ValidatedScoreFile};
 use crate::cli::output::{
     format_job_detail, format_jobs_table, format_stats, format_watch_positions, print_json,
-    print_raw_json,
+    print_raw_json, print_raw_json_minified,
 };
 use crate::db::paths::DataPaths;
 use crate::error::{map_sqlite, AppError, AppResult};
@@ -19,10 +20,11 @@ use crate::jobs::metadata::resolve_job_metadata;
 use crate::jobs::service::{
     add_job_event, archive_job, create_job_from_url_with_careers, date_column, date_from_boundary,
     date_to_boundary, delete_jobs, dismiss_watch_job, get_job_by_id, get_job_detail,
-    get_pipeline_counts, get_weekly_activity, job_cols, list_jobs, map_job, partition_statuses,
-    reset_dismissed_watch_job, resolve_title_from_url, retain_watch_positions_matching_criteria,
-    save_open_watch_job, set_job_favorite, unarchive_job, update_job, validate_date_range,
-    JobFilters, UpdateJobInput, JOB_COL_COUNT,
+    get_pipeline_counts, get_weekly_activity, job_cols, list_jobs, map_job,
+    parse_updated_since_bound, partition_statuses, reset_dismissed_watch_job,
+    resolve_title_from_url, retain_watch_positions_matching_criteria, save_open_watch_job,
+    set_job_favorite, unarchive_job, update_job, validate_date_range, JobFilters, UpdateJobInput,
+    JOB_COL_COUNT,
 };
 use crate::models::{is_job_status, JobListItem};
 use crate::runner::run_jobs_cycle_trigger;
@@ -47,18 +49,10 @@ pub fn resolve_target_job_id(conn: &Connection, target: &str) -> AppResult<Strin
         return Ok(id);
     }
 
-    // 2. Canonical URL exact match
+    // 2. Canonical URL exact match. `jt exists` uses this same lookup.
     if let Ok(canonical) = normalize_canonical_url(trimmed) {
-        if let Some(id) = conn
-            .query_row(
-                "SELECT id FROM jobs WHERE canonical_url = ?1",
-                params![canonical],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(map_sqlite)?
-        {
-            return Ok(id);
+        if let Some(hit) = job_hit_by_canonical_url(conn, &canonical)? {
+            return Ok(hit.id);
         }
     }
 
@@ -101,6 +95,228 @@ pub fn resolve_target_job_id(conn: &Connection, target: &str) -> AppResult<Strin
     }
 
     Err(AppError::from(format!("No job found matching '{trimmed}'")))
+}
+
+struct JobUrlHit {
+    id: String,
+    status: String,
+    canonical_url: String,
+}
+
+fn map_job_url_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobUrlHit> {
+    Ok(JobUrlHit {
+        id: row.get(0)?,
+        status: row.get(1)?,
+        canonical_url: row.get(2)?,
+    })
+}
+
+/// Exact `canonical_url` lookup shared with `jt get`. Includes every status
+/// (archived and closed jobs stay in this table).
+fn job_hit_by_canonical_url(conn: &Connection, canonical: &str) -> AppResult<Option<JobUrlHit>> {
+    conn.query_row(
+        "SELECT id, status, canonical_url FROM jobs WHERE canonical_url = ?1",
+        params![canonical],
+        map_job_url_hit,
+    )
+    .optional()
+    .map_err(map_sqlite)
+}
+
+fn job_hits_by_exact_url(conn: &Connection, url: &str) -> AppResult<Vec<JobUrlHit>> {
+    let mut stmt = conn.prepare("SELECT id, status, canonical_url FROM jobs WHERE url = ?1")?;
+    let rows = stmt
+        .query_map(params![url], map_job_url_hit)
+        .map_err(map_sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite)
+}
+
+/// One `jt exists` row. `id` and `status` are omitted from JSON when the URL is not tracked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExistsResult {
+    pub url: String,
+    pub canonical_url: Option<String>,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+fn exists_found(url: &str, hit: JobUrlHit) -> ExistsResult {
+    ExistsResult {
+        url: url.to_string(),
+        canonical_url: Some(hit.canonical_url),
+        exists: true,
+        id: Some(hit.id),
+        status: Some(hit.status),
+    }
+}
+
+const EXISTS_EXAMPLES: &str = "\
+  jt exists \"https://example.com/jobs/1\" --json
+  jt exists --stdin --json";
+
+/// Positionals first, then newline-separated stdin text when `stdin` is set.
+/// Blank stdin lines are skipped. An empty positional URL is an error.
+pub(crate) fn collect_exists_urls(
+    positionals: &[String],
+    stdin: Option<&str>,
+) -> AppResult<Vec<String>> {
+    let mut urls = Vec::new();
+    for raw in positionals {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::from(format!(
+                "URL cannot be empty.\n{EXISTS_EXAMPLES}"
+            )));
+        }
+        urls.push(trimmed.to_string());
+    }
+    if let Some(text) = stdin {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_string());
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Err(AppError::from(format!(
+            "No URL specified.\n{EXISTS_EXAMPLES}"
+        )));
+    }
+    Ok(urls)
+}
+
+/// Resolve one posting URL the way jobs are stored: canonical URL first, then
+/// an exact match on the raw `url` column. `jt get`'s later substring search
+/// is not used here; a prefix of a tracked URL is not the same posting.
+pub(crate) fn lookup_url_exists(conn: &Connection, raw_url: &str) -> AppResult<ExistsResult> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return Err(AppError::from(format!(
+            "URL cannot be empty.\n{EXISTS_EXAMPLES}"
+        )));
+    }
+    let normalized = normalize_canonical_url(url).ok();
+    if let Some(canonical) = &normalized {
+        if let Some(hit) = job_hit_by_canonical_url(conn, canonical)? {
+            return Ok(exists_found(url, hit));
+        }
+    }
+
+    let mut raw_keys = vec![url.to_string()];
+    if let Some(canonical) = &normalized {
+        if canonical != url {
+            raw_keys.push(canonical.clone());
+        }
+    }
+    let mut hits: Vec<JobUrlHit> = Vec::new();
+    for key in &raw_keys {
+        for hit in job_hits_by_exact_url(conn, key)? {
+            if hits.iter().any(|existing| existing.id == hit.id) {
+                continue;
+            }
+            hits.push(hit);
+        }
+    }
+    match hits.len() {
+        0 => Ok(ExistsResult {
+            url: url.to_string(),
+            canonical_url: normalized,
+            exists: false,
+            id: None,
+            status: None,
+        }),
+        1 => Ok(exists_found(url, hits.remove(0))),
+        _ => {
+            let ids = hits
+                .iter()
+                .map(|hit| hit.id.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::from(format!(
+                "ambiguous URL '{url}' matches {} jobs: {ids}",
+                hits.len()
+            )))
+        }
+    }
+}
+
+pub(crate) fn format_exists_line(result: &ExistsResult) -> String {
+    let mut line = if result.exists {
+        format!(
+            "{} found {} {}",
+            result.url,
+            result.id.as_deref().unwrap_or("-"),
+            result.status.as_deref().unwrap_or("-"),
+        )
+    } else {
+        format!("{} not-found", result.url)
+    };
+    if let Some(canonical) = result.canonical_url.as_deref() {
+        if canonical != result.url {
+            line.push_str(" canonical=");
+            line.push_str(canonical);
+        }
+    }
+    line
+}
+
+pub(crate) fn exists_status_code(results: &[ExistsResult]) -> i32 {
+    if results.iter().all(|result| result.exists) {
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn exists_json_value(results: &[ExistsResult]) -> AppResult<serde_json::Value> {
+    let payload = if results.len() == 1 {
+        serde_json::to_value(&results[0])
+    } else {
+        serde_json::to_value(results)
+    };
+    payload.map_err(|err| AppError::from(format!("Failed to serialize exists result: {err}")))
+}
+
+fn print_exists_results(results: &[ExistsResult], json: bool) -> AppResult<()> {
+    if json {
+        let payload = exists_json_value(results)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|err| {
+                AppError::from(format!("Failed to serialize exists result: {err}"))
+            })?
+        );
+    } else {
+        for result in results {
+            println!("{}", format_exists_line(result));
+        }
+    }
+    Ok(())
+}
+
+/// Read-only URL de-dupe. Returns 0 when every URL is tracked and 1 when any is not.
+pub fn handle_exists(conn: &Connection, args: ExistsArgs, json: bool) -> AppResult<i32> {
+    let stdin = if args.stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|err| AppError::from(format!("Failed to read URLs from stdin: {err}")))?;
+        Some(buf)
+    } else {
+        None
+    };
+    let urls = collect_exists_urls(&args.urls, stdin.as_deref())?;
+    let mut results = Vec::with_capacity(urls.len());
+    for url in &urls {
+        results.push(lookup_url_exists(conn, url)?);
+    }
+    print_exists_results(&results, json)?;
+    Ok(exists_status_code(&results))
 }
 
 fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
@@ -250,6 +466,13 @@ pub fn handle_list(
     }
     validate_date_range(args.date_from.as_deref(), args.date_to.as_deref())?;
 
+    // Updated_Since (Req 3.1, 3.3): accept a date or ISO-8601 datetime. Invalid
+    // values are rejected by name before any rows are produced, like --status.
+    let updated_since_bound = match args.updated_since.as_deref() {
+        Some(raw) => Some(parse_updated_since_bound(raw)?),
+        None => None,
+    };
+
     let field_in_domain = date_column(args.date_field.as_deref()).is_some();
     let (date_from_bound, date_to_bound) = if field_in_domain {
         (
@@ -290,6 +513,7 @@ pub fn handle_list(
         },
         min_company_stability: args.min_company_stability,
         min_employment_stability: args.min_employment_stability,
+        updated_since: updated_since_bound,
         limit: args.limit,
     };
 
@@ -299,8 +523,22 @@ pub fn handle_list(
     }
 
     if json {
-        print_json(&jobs);
+        // Projection applies to --json only. With neither --compact nor
+        // --fields, keep today's full nested JobListItem payload (Req 2.7).
+        if args.projection.compact || !args.projection.fields.is_empty() {
+            let projected = crate::cli::project::project_list(
+                &jobs,
+                &args.projection.fields,
+                args.projection.compact,
+                false,
+            )?;
+            print_raw_json_minified(&projected);
+        } else {
+            print_json(&jobs);
+        }
     } else {
+        // Table output is unchanged; --fields / --compact are ignored here
+        // (documented in --help as applying to --json only).
         format_jobs_table(&jobs);
     }
     Ok(())
@@ -312,7 +550,18 @@ pub fn handle_get(conn: &Connection, args: GetArgs, json: bool) -> AppResult<()>
         .ok_or_else(|| AppError::from(format!("Job with ID {job_id} not found")))?;
 
     if json {
-        print_json(&detail);
+        // Projection applies to --json only. With neither flag, keep today's
+        // full nested JobDetail payload (events / attached included).
+        if args.projection.compact || !args.projection.fields.is_empty() {
+            let projected = crate::cli::project::project_detail(
+                &detail,
+                &args.projection.fields,
+                args.projection.compact,
+            )?;
+            print_raw_json_minified(&projected);
+        } else {
+            print_json(&detail);
+        }
     } else {
         format_job_detail(&detail);
     }
@@ -994,6 +1243,14 @@ fn load_watch_positions(conn: &Connection, args: WatchListArgs) -> AppResult<Vec
         sql.push_str(" AND (j.watch_disposition IS NULL OR j.watch_disposition != 'dismissed')");
     }
 
+    // Updated_Since (Req 4.5): same `j.updated_at >= ?` lower bound as `jt list`,
+    // validated/normalized the same way. Invalid values exit nonzero with no rows.
+    if let Some(raw) = args.updated_since.as_deref() {
+        let bound = parse_updated_since_bound(raw)?;
+        sql.push_str(" AND j.updated_at >= ?");
+        values.push(Box::new(bound));
+    }
+
     sql.push_str(" ORDER BY j.updated_at DESC");
 
     let mut stmt = conn.prepare(&sql).map_err(map_sqlite)?;
@@ -1019,10 +1276,27 @@ fn load_watch_positions(conn: &Connection, args: WatchListArgs) -> AppResult<Vec
 }
 
 fn handle_watch_list(conn: &Connection, args: WatchListArgs, json: bool) -> AppResult<()> {
+    let full = args.full;
+    let fields = args.projection.fields.clone();
+    let compact_flag = args.projection.compact;
     let positions = load_watch_positions(conn, args)?;
 
     if json {
-        print_json(&positions);
+        if full {
+            // --full restores today's nested JobListItem payload (Req 4.2).
+            print_json(&positions);
+        } else if !fields.is_empty() {
+            // Explicit --fields projection wins (Req 1.8, 4.2).
+            let projected = crate::cli::project::project_list(&positions, &fields, false, true)?;
+            print_raw_json_minified(&projected);
+        } else {
+            // Default JSON for watches is compact, with watchDisposition/source
+            // appended to the preset (Req 4.1). --compact is also accepted and
+            // produces the same payload.
+            let _ = compact_flag;
+            let projected = crate::cli::project::project_list(&positions, &[], true, true)?;
+            print_raw_json_minified(&projected);
+        }
     } else {
         format_watch_positions(&positions);
     }
@@ -1046,6 +1320,12 @@ pub async fn handle_watches(
                 company: None,
                 search: None,
                 limit: None,
+                updated_since: None,
+                full: false,
+                projection: crate::cli::args::ProjectionArgs {
+                    fields: Vec::new(),
+                    compact: false,
+                },
             };
             handle_watch_list(conn, default_args, json)?;
         }
@@ -1131,6 +1411,11 @@ mod tests {
             limit: None,
             min_company_stability: None,
             min_employment_stability: None,
+            updated_since: None,
+            projection: crate::cli::args::ProjectionArgs {
+                fields: Vec::new(),
+                compact: false,
+            },
         }
     }
 
@@ -1316,6 +1601,12 @@ mod tests {
                 company: None,
                 search: None,
                 limit: None,
+                updated_since: None,
+                full: false,
+                projection: crate::cli::args::ProjectionArgs {
+                    fields: Vec::new(),
+                    compact: false,
+                },
             },
         )
         .unwrap();
@@ -1327,6 +1618,372 @@ mod tests {
             Some("Build distributed systems")
         );
         assert_eq!(positions[0].job.location.as_deref(), Some("Remote"));
+    }
+
+    #[test]
+    fn watch_compact_default_adds_disposition_and_source_and_full_nests() {
+        use crate::cli::project::project_list;
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let company_id = create_id();
+        let job_id = create_id();
+        let timestamp = now_iso();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, 'Acme', ?2, ?2)",
+            params![company_id, timestamp],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO jobs (
+                id, company_id, title, url, canonical_url, status, posting_state, source,
+                description, location, is_new_from_watch, watch_disposition,
+                missing_from_sync_count, is_favorite, created_at, updated_at
+            ) VALUES (
+                ?1, ?2, 'Platform Engineer', 'https://example.com/jobs/1',
+                'https://example.com/jobs/1', 'wishlist', 'active', 'greenhouse',
+                'Build distributed systems', 'Remote', 1, 'new', 0, 0, ?3, ?3
+            )"#,
+            params![job_id, company_id, timestamp],
+        )
+        .unwrap();
+
+        let positions = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                new_only: false,
+                dismissed: false,
+                all: true,
+                provider: None,
+                company: None,
+                search: None,
+                limit: None,
+                updated_since: None,
+                full: false,
+                projection: crate::cli::args::ProjectionArgs {
+                    fields: Vec::new(),
+                    compact: false,
+                },
+            },
+        )
+        .unwrap();
+
+        // Default watches JSON is compact with watchDisposition/source and no
+        // nested "job" / long fields.
+        let compact = project_list(&positions, &[], true, true).unwrap();
+        let row = &compact.as_array().unwrap()[0];
+        let obj = row.as_object().unwrap();
+        assert!(!obj.contains_key("job"));
+        assert_eq!(obj.get("watchDisposition").unwrap(), "new");
+        assert_eq!(obj.get("source").unwrap(), "greenhouse");
+        assert!(!obj.contains_key("description"));
+        assert!(!obj.contains_key("notes"));
+
+        // --full keeps today's nested JobListItem shape.
+        let full = serde_json::to_value(&positions).unwrap();
+        assert!(full.as_array().unwrap()[0]
+            .as_object()
+            .unwrap()
+            .contains_key("job"));
+    }
+
+    #[test]
+    fn list_compact_and_fields_projection_shapes() {
+        use crate::cli::project::{project_detail, project_list};
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let (job, _company) = crate::jobs::service::create_job_from_url(
+            &conn,
+            "https://example.com/jobs/staff",
+            "Staff Engineer",
+            Some("Acme"),
+            Some("wishlist"),
+            None,
+            Some("A long job description"),
+            None,
+        )
+        .unwrap();
+
+        let items =
+            crate::jobs::service::list_jobs(&conn, crate::jobs::service::JobFilters::default())
+                .unwrap();
+
+        // Compact: exactly the 11 preset keys, no nesting, no long fields.
+        let compact = project_list(&items, &[], true, false).unwrap();
+        let obj = compact.as_array().unwrap()[0].as_object().unwrap().clone();
+        for key in crate::cli::project::COMPACT_FIELDS {
+            assert!(obj.contains_key(*key), "compact missing {key}");
+        }
+        assert_eq!(obj.len(), crate::cli::project::COMPACT_FIELDS.len());
+        assert!(!obj.contains_key("job"));
+        assert!(!obj.contains_key("description"));
+
+        // --fields wins over --compact and only emits the requested keys.
+        let projected = project_list(
+            &items,
+            &["id".to_string(), "title".to_string()],
+            true,
+            false,
+        )
+        .unwrap();
+        let obj = projected.as_array().unwrap()[0].as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("id"));
+        assert!(obj.contains_key("title"));
+
+        // get compact emits one object (not an array), without events/attached.
+        let detail = crate::jobs::service::get_job_detail(&conn, &job.id)
+            .unwrap()
+            .unwrap();
+        let got = project_detail(&detail, &[], true).unwrap();
+        assert!(got.is_object());
+        let obj = got.as_object().unwrap();
+        assert!(!obj.contains_key("events"));
+        assert!(!obj.contains_key("attached"));
+
+        // get --fields can opt into events.
+        let with_events =
+            project_detail(&detail, &["id".to_string(), "events".to_string()], false).unwrap();
+        assert!(with_events.as_object().unwrap().contains_key("events"));
+    }
+
+    #[test]
+    fn list_fields_unknown_name_errors() {
+        use crate::cli::project::project_list;
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        crate::jobs::service::create_job_from_url(
+            &conn,
+            "https://example.com/jobs/x",
+            "X",
+            Some("Acme"),
+            Some("wishlist"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let items =
+            crate::jobs::service::list_jobs(&conn, crate::jobs::service::JobFilters::default())
+                .unwrap();
+        let err = project_list(&items, &["bogusField".to_string()], false, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bogusField"), "{err}");
+    }
+
+    #[test]
+    fn parse_updated_since_bound_accepts_date_and_iso_rejects_garbage() {
+        use crate::jobs::service::parse_updated_since_bound;
+        // Date-only becomes a start-of-day boundary (the bare date).
+        assert_eq!(
+            parse_updated_since_bound("2026-11-01").unwrap(),
+            "2026-11-01"
+        );
+        // ISO-8601 datetimes pass through unchanged.
+        assert_eq!(
+            parse_updated_since_bound("2026-11-01T08:00:00Z").unwrap(),
+            "2026-11-01T08:00:00Z"
+        );
+        assert!(parse_updated_since_bound("2026-11-01T00:00:00-08:00").is_ok());
+        // Garbage, empty, and malformed dates are rejected by name.
+        for bad in ["nope", "", "2026-13-40", "2026/11/01", "last week"] {
+            let err = parse_updated_since_bound(bad).unwrap_err().to_string();
+            assert!(err.contains("Invalid --updated-since"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn handle_list_updated_since_filters_and_rejects_garbage() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let company_id = create_id();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, 'Acme', ?2, ?2)",
+            params![company_id, now_iso()],
+        )
+        .unwrap();
+        // Two jobs with distinct updated_at values.
+        let older = create_id();
+        let newer = create_id();
+        conn.execute(
+            r#"INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                posting_state, source, is_new_from_watch, missing_from_sync_count,
+                is_favorite, created_at, updated_at)
+               VALUES (?1, ?2, 'Older', 'https://example.com/jobs/old',
+               'https://example.com/jobs/old', 'wishlist', 'active', 'manual', 0, 0, 0,
+               '2026-10-01T00:00:00-08:00', '2026-10-01T00:00:00-08:00')"#,
+            params![older, company_id],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                posting_state, source, is_new_from_watch, missing_from_sync_count,
+                is_favorite, created_at, updated_at)
+               VALUES (?1, ?2, 'Newer', 'https://example.com/jobs/new',
+               'https://example.com/jobs/new', 'wishlist', 'active', 'manual', 0, 0, 0,
+               '2026-11-20T00:00:00-08:00', '2026-11-20T00:00:00-08:00')"#,
+            params![newer, company_id],
+        )
+        .unwrap();
+
+        let bound = crate::jobs::service::parse_updated_since_bound("2026-11-01").unwrap();
+        let filtered = crate::jobs::service::list_jobs(
+            &conn,
+            crate::jobs::service::JobFilters {
+                updated_since: Some(bound),
+                is_archived: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ids: Vec<String> = filtered.into_iter().map(|i| i.job.id).collect();
+        assert_eq!(
+            ids,
+            vec![newer.clone()],
+            "only the newer job passes the bound"
+        );
+
+        // Combines with --status and --limit through handle_list; garbage input
+        // is rejected before any rows are produced.
+        let (etc_conn, paths) = (
+            &conn,
+            DataPaths::from_data_dir(std::path::PathBuf::from("/nonexistent/jt-updated")),
+        );
+        let garbage = handle_list(
+            etc_conn,
+            &paths,
+            ListArgs {
+                updated_since: Some("not-a-date".to_string()),
+                ..empty_list_args()
+            },
+            true,
+        );
+        assert!(garbage
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid --updated-since"));
+
+        // Valid value combined with --status/--limit succeeds (prints to stdout).
+        handle_list(
+            &conn,
+            &paths,
+            ListArgs {
+                updated_since: Some("2026-11-01".to_string()),
+                status: vec!["wishlist".to_string()],
+                limit: Some(1),
+                ..empty_list_args()
+            },
+            true,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn unflagged_list_and_get_keep_full_payload_shape() {
+        // Req 8.2 / 8.3: without --compact / --fields the full nested payloads
+        // are unchanged, including notes on list and events on get.
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let (job, _company) = crate::jobs::service::create_job_from_url(
+            &conn,
+            "https://example.com/jobs/compat",
+            "Compat Role",
+            Some("Acme"),
+            Some("wishlist"),
+            None,
+            Some("A referral note that must survive"),
+            None,
+        )
+        .unwrap();
+
+        let items =
+            crate::jobs::service::list_jobs(&conn, crate::jobs::service::JobFilters::default())
+                .unwrap();
+        // Unflagged list JSON is the Full_Payload: [{ job: {...}, companyName }].
+        let list_json = serde_json::to_value(&items).unwrap();
+        let first = &list_json.as_array().unwrap()[0];
+        assert!(first.get("job").is_some(), "list row should nest under job");
+        assert!(first.get("companyName").is_some());
+        assert_eq!(
+            first["job"]["notes"], "A referral note that must survive",
+            "notes must be present in the full list payload"
+        );
+        assert!(first["job"].get("description").is_some());
+        assert!(first["job"].get("lastCheckResult").is_some());
+
+        // Unflagged get JSON keeps events / attached.
+        let detail = crate::jobs::service::get_job_detail(&conn, &job.id)
+            .unwrap()
+            .unwrap();
+        let detail_json = serde_json::to_value(&detail).unwrap();
+        assert!(detail_json.get("events").is_some());
+        assert!(detail_json.get("attached").is_some());
+        assert!(detail_json.get("company").is_some());
+        assert!(detail_json["job"].get("notes").is_some());
+    }
+
+    #[test]
+    fn watch_list_updated_since_filters_and_rejects_garbage() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let company_id = create_id();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, 'Acme', ?2, ?2)",
+            params![company_id, now_iso()],
+        )
+        .unwrap();
+        for (title, slug, updated) in [
+            ("Older", "w-old", "2026-10-01T00:00:00-08:00"),
+            ("Newer", "w-new", "2026-11-20T00:00:00-08:00"),
+        ] {
+            conn.execute(
+                r#"INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                    posting_state, source, is_new_from_watch, watch_disposition,
+                    missing_from_sync_count, is_favorite, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?4, 'wishlist', 'active', 'greenhouse', 1, 'new', 0, 0, ?5, ?5)"#,
+                params![create_id(), company_id, title, format!("https://example.com/jobs/{slug}"), updated],
+            )
+            .unwrap();
+        }
+
+        let base = || WatchListArgs {
+            new_only: false,
+            dismissed: false,
+            all: true,
+            provider: None,
+            company: None,
+            search: None,
+            limit: None,
+            updated_since: None,
+            full: false,
+            projection: crate::cli::args::ProjectionArgs {
+                fields: Vec::new(),
+                compact: false,
+            },
+        };
+
+        let filtered = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                updated_since: Some("2026-11-01".to_string()),
+                ..base()
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].job.title, "Newer");
+
+        let garbage = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                updated_since: Some("whenever".to_string()),
+                ..base()
+            },
+        );
+        assert!(garbage
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid --updated-since"));
     }
 
     #[test]
@@ -1386,6 +2043,12 @@ mod tests {
                     company: Some("Acme".to_string()),
                     search: Some(search_term.to_string()),
                     limit: Some(1),
+                    updated_since: None,
+                    full: false,
+                    projection: crate::cli::args::ProjectionArgs {
+                        fields: Vec::new(),
+                        compact: false,
+                    },
                 },
             )
             .unwrap();
@@ -1403,6 +2066,12 @@ mod tests {
                 company: None,
                 search: Some("no matching posting".to_string()),
                 limit: None,
+                updated_since: None,
+                full: false,
+                projection: crate::cli::args::ProjectionArgs {
+                    fields: Vec::new(),
+                    compact: false,
+                },
             },
         )
         .unwrap();

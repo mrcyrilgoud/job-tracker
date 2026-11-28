@@ -28,14 +28,24 @@ fn main() {
             // If explicit CLI command or --run-jobs flag was provided, run the CLI
             if cli.command.is_some() || cli.run_jobs {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-                if let Err(e) = rt.block_on(job_tracker_lib::run_cli(cli)) {
-                    if json && (!score_import || e.code_parts().code != "score_import_failed") {
-                        job_tracker_lib::cli::output::print_json_error(&e);
+                let exists_command = matches!(
+                    &cli.command,
+                    Some(job_tracker_lib::cli::args::Commands::Exists(_))
+                );
+                match rt.block_on(job_tracker_lib::run_cli(cli)) {
+                    Ok(0) => {}
+                    Ok(code) => std::process::exit(code),
+                    Err(e) => {
+                        if json && (!score_import || e.code_parts().code != "score_import_failed") {
+                            job_tracker_lib::cli::output::print_json_error(&e);
+                        }
+                        if !quiet {
+                            eprintln!("Error: {e}");
+                        }
+                        std::process::exit(job_tracker_lib::cli::cli_failure_exit_code(
+                            exists_command,
+                        ));
                     }
-                    if !quiet {
-                        eprintln!("Error: {e}");
-                    }
-                    std::process::exit(1);
                 }
                 return;
             }

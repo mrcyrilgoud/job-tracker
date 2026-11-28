@@ -48,9 +48,15 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Goal | Example |
 | --- | --- |
 | Pipeline overview | `jt stats --json` |
+| Compact list (prefer this) | `jt list --json --compact` |
+| Pick fields | `jt list --json --fields id,canonicalUrl,status,updatedAt` |
+| Incremental sync | `jt list --json --updated-since 2026-11-01` |
 | Search / de-dupe | `jt list --search "Stripe" --json` |
+| URL already tracked? | `jt exists "<url>" --json` |
 | Filter status | `jt list --status wishlist --json` |
+| Full list (legacy payload) | `jt list --json` |
 | Detail + history | `jt get <id_or_url> --json` |
+| Compact detail | `jt get <id_or_url> --json --compact` |
 | Add from URL | `jt add "<url>" --status wishlist --notes "…" --json` |
 | Status / applied date | `jt update <id> --status applied --applied-at today --json` |
 | Application ease (1–5, 5 = easiest; null if unset) | `jt update <id> --application-ease 4 --json` |
@@ -59,8 +65,22 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Apply a Score_File | `jt scores import <path> --yes --json` |
 | Permanently delete | `jt delete <id> [<id>...] --yes --json` |
 | Append note | `jt note <id> "Recruiter screen Friday" --json` |
-| Watch triage | `jt watches list --new-only --json` |
+| Watch triage (compact by default) | `jt watches list --new-only --json` |
+| Watch triage, full payload | `jt watches list --new-only --json --full` |
 | Full sync cycle | `jt sync --json` (or `--run-jobs`) |
+
+`jt exists <url> [<url> ...]` answers whether a posting URL is already tracked without listing every job. It normalizes each URL with the same canonical-URL logic used when storing jobs and resolving `jt get <url>`, then matches `canonical_url`. An exact match on the stored raw `url` is the fallback. Archived and closed jobs are included, and a match reports that job's `status`. The command is read-only: it does not create a database, migrate, write rows, refresh the CSV mirror, or report backfill conflicts. `--stdin` appends newline-separated URLs (blank lines are ignored). With `--json`, one URL prints an object `{"url", "canonicalUrl", "exists", "id", "status"}` (`id` and `status` are omitted when `exists` is false; `canonicalUrl` is null when the input does not parse as a URL). Several URLs print a JSON array of those objects, in input order. Exit 0 when every URL is tracked, 1 when any is not, and 2 when the check cannot run (database missing or unreadable, stdin unreadable, or more than one job matches). Argument-parsing failures still use the CLI parser's existing exit status. A URL that fails normalization is not tracked and counts toward exit 1.
+
+### Compact reads (prefer for token savings)
+
+`jt list --json` and `jt get --json` still return today's Full_Payload (`[{ "job": {...}, "companyName": "..." }, ...]` and the nested `JobDetail` with `events` / `attached`) so existing parsers keep working. To save tokens, prefer the opt-in projections:
+
+- `--compact` emits a flat object per row with exactly `id`, `companyName`, `title`, `status`, `canonicalUrl`, `appeal`, `applicationEase`, `companyStability`, `employmentStability`, `updatedAt` (watches list also adds `watchDisposition` and `source`). It drops `notes`, `description`, `lastCheckResult`, and the raw `url` (ask for it with `--fields url` if needed). Null scores stay as JSON `null`. Compact / `--fields` JSON is minified (one line); unflagged JSON stays pretty-printed.
+- `--fields a,b,c` emits only those keys (camelCase; aliases `company`, snake_case, and `job.<name>` are accepted). An unknown name exits nonzero and names it. `--fields` wins over `--compact`. On `jt get`, `events` and `attached` are available as field names but are omitted unless requested.
+- `--updated-since <ISO>` (on `jt list` and `jt watches list`) keeps only rows with `updatedAt >= bound`, where `<ISO>` is a `YYYY-MM-DD` date or a full ISO-8601 datetime. Invalid values exit nonzero with no rows. It ANDs with the other filters. `updatedAt` only moves when a user-visible field changes (the hourly sync and posting re-checks no longer stamp unchanged jobs), so it is a usable "changed since" cursor.
+- **`jt watches list --json` is now compact by default** (Compact_Preset plus `watchDisposition` / `source`). Pass `--full` to restore the old nested `JobListItem` payload; `--full` conflicts with `--compact` / `--fields`.
+- Flags apply to `--json` only; table output is unchanged. `jt list | head` and other early-closed pipes now exit 0 instead of panicking.
+- For a quick "is this posting already tracked?" check use `jt exists <url>` (above); use `jt get <url> --json` to resolve a full record by canonical URL, id, id prefix, or URL substring.
 
 `closed` is a normal persisted status: setting it (GUI, `jt update --status closed`, or a CSV row) keeps the job, records a `status_changed` event, preserves history, round-trips through CSV, and is counted in stats / `jt list --status closed`. It no longer deletes the job. Archiving (`archived`) is separate. Permanent deletion is `jt delete <id> --yes` (or the explicit Delete action in the app). Pass `--yes` so the command does not prompt; a missing or ambiguous id deletes nothing and exits nonzero.
 

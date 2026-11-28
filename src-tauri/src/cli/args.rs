@@ -29,6 +29,33 @@ pub fn parse_employment_stability(raw: &str) -> Result<i64, String> {
     }
 }
 
+/// Shared JSON projection flags for `list`, `get`, and `watches list`. Keep the
+/// names identical across subcommands so `--help` matches. These apply to
+/// `--json` output only; table / human output is unaffected.
+#[derive(Debug, Args)]
+pub struct ProjectionArgs {
+    #[arg(
+        long,
+        value_delimiter = ',',
+        num_args = 1..,
+        value_name = "FIELDS",
+        help = "JSON keys to include (camelCase). Applies to --json only. \
+                Aliases accepted: company, snake_case, job.<name>. \
+                Example: id,companyName,title,status,canonicalUrl"
+    )]
+    pub fields: Vec<String>,
+
+    #[arg(
+        long,
+        help = "JSON compact preset keys: id, companyName, title, status, \
+                canonicalUrl, appeal, applicationEase, companyStability, \
+                employmentStability, updatedAt (plus watchDisposition, source on \
+                watches list). Omits notes, description, and lastCheckResult. \
+                Applies to --json only"
+    )]
+    pub compact: bool,
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "job-tracker",
@@ -80,6 +107,24 @@ pub enum Commands {
 
     #[command(name = "get", about = "Show full details, notes, and events for a job")]
     Get(GetArgs),
+
+    #[command(
+        name = "exists",
+        about = "Check whether posting URLs are already tracked",
+        long_about = "Check each posting URL against tracked jobs, including archived and closed jobs.\n\n\
+Matches the canonical URL stored for the job, using the same normalization as job create and `jt get`. \
+If that misses, an exact match on the stored raw URL is used. The command is read-only: it does not migrate, \
+write, refresh the CSV mirror, or report backfill conflicts.\n\n\
+Exit status: 0 when every URL is already tracked, 1 when any URL is not tracked, 2 when the check cannot run \
+(database missing or unreadable, stdin unreadable, or more than one job matches a URL). \
+A value that does not parse as a URL is reported as not tracked. \
+Argument-parsing failures still use the CLI parser's exit status.",
+        after_help = "Examples:\n  \
+jt exists \"https://boards.greenhouse.io/stripe/jobs/123\" --json\n  \
+jt exists \"https://example.com/a\" \"https://example.com/b/?utm_source=x\" --json\n  \
+jt exists --stdin --json"
+    )]
+    Exists(ExistsArgs),
 
     #[command(name = "add", about = "Add a job posting by URL (with auto-scraping)")]
     Add(AddArgs),
@@ -186,12 +231,37 @@ pub struct ListArgs {
         help = "Only jobs with employment stability >= N (integer 1-5, 5 = most secure; applies to every job at its company); unscored companies are excluded"
     )]
     pub min_employment_stability: Option<i64>,
+
+    #[arg(
+        long,
+        value_name = "ISO",
+        help = "Only jobs with updatedAt >= ISO date or datetime (YYYY-MM-DD or full ISO-8601)"
+    )]
+    pub updated_since: Option<String>,
+
+    #[command(flatten)]
+    pub projection: ProjectionArgs,
 }
 
 #[derive(Debug, Args)]
 pub struct GetArgs {
     #[arg(help = "Job ID (full or prefix) or Job URL")]
     pub target: String,
+
+    #[command(flatten)]
+    pub projection: ProjectionArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct ExistsArgs {
+    #[arg(help = "Posting URL to check. Repeat to check several in one call")]
+    pub urls: Vec<String>,
+
+    #[arg(
+        long,
+        help = "Read additional newline-separated posting URLs from stdin (blank lines are ignored)"
+    )]
+    pub stdin: bool,
 }
 
 #[derive(Debug, Args)]
@@ -508,6 +578,23 @@ pub struct WatchListArgs {
 
     #[arg(short = 'n', long, help = "Limit count")]
     pub limit: Option<usize>,
+
+    #[arg(
+        long,
+        value_name = "ISO",
+        help = "Only watch positions with updatedAt >= ISO date or datetime (YYYY-MM-DD or full ISO-8601)"
+    )]
+    pub updated_since: Option<String>,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["compact", "fields"],
+        help = "Emit the full nested job object (legacy jt watches list --json shape)"
+    )]
+    pub full: bool,
+
+    #[command(flatten)]
+    pub projection: ProjectionArgs,
 }
 
 #[derive(Debug, Args)]

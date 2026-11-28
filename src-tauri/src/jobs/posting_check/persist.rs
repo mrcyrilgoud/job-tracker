@@ -110,7 +110,7 @@ pub fn apply_classified_check(
         let updated = c
             .execute(
                 "UPDATE jobs SET posting_state = ?1, last_checked_at = ?2, last_check_result = ?3,
-                     updated_at = ?4
+                     updated_at = CASE WHEN posting_state IS NOT ?1 THEN ?4 ELSE updated_at END
                  WHERE id = ?5",
                 params![
                     new_state.as_str(),
@@ -334,6 +334,41 @@ mod tests {
             applied.last_check_result,
             "inactive: posting returned HTTP 404"
         );
+    }
+
+    #[test]
+    fn recheck_with_same_state_records_the_check_but_not_updated_at() {
+        let conn = db();
+        apply(&conn, None, PostingState::Inactive, T1);
+        conn.execute(
+            "UPDATE jobs SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = 'j1'",
+            [],
+        )
+        .unwrap();
+
+        apply(&conn, None, PostingState::Inactive, T2);
+
+        let (state, checked, _result, updated) = job_row(&conn);
+        assert_eq!(state, "inactive");
+        assert_eq!(checked.as_deref(), Some(T2));
+        assert_eq!(updated, "2000-01-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn recheck_with_changed_state_bumps_updated_at() {
+        let conn = db();
+        apply(&conn, None, PostingState::Inactive, T1);
+        conn.execute(
+            "UPDATE jobs SET updated_at = '2000-01-01T00:00:00.000Z' WHERE id = 'j1'",
+            [],
+        )
+        .unwrap();
+
+        apply(&conn, None, PostingState::Active, T2);
+
+        let (state, _checked, _result, updated) = job_row(&conn);
+        assert_eq!(state, "active");
+        assert_ne!(updated, "2000-01-01T00:00:00.000Z");
     }
 
     #[test]

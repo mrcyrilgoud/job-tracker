@@ -186,7 +186,7 @@ fn apply_watch_sync_inner(
                 }
             } else if included {
                 conn.execute(
-                    "UPDATE jobs SET title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, watch_filtered=?4, updated_at=?5 WHERE id=?6",
+                    "UPDATE jobs SET updated_at = CASE WHEN title IS NOT ?1 OR url IS NOT ?2 OR location IS NOT COALESCE(?3, location) OR watch_filtered IS NOT ?4 THEN ?5 ELSE updated_at END, title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, watch_filtered=?4 WHERE id=?6",
                     params![
                         remote.title,
                         remote.url,
@@ -199,7 +199,7 @@ fn apply_watch_sync_inner(
                 .map_err(map_sqlite)?;
             } else {
                 conn.execute(
-                    "UPDATE jobs SET title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, updated_at=?4 WHERE id=?5",
+                    "UPDATE jobs SET updated_at = CASE WHEN title IS NOT ?1 OR url IS NOT ?2 OR location IS NOT COALESCE(?3, location) THEN ?4 ELSE updated_at END, title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0 WHERE id=?5",
                     params![
                         remote.title,
                         remote.url,
@@ -233,7 +233,7 @@ fn apply_watch_sync_inner(
             // any previously recorded value unchanged (Req 9.5).
             if included {
                 conn.execute(
-                    "UPDATE jobs SET source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0, watch_filtered=?6, updated_at=?7 WHERE id=?8",
+                    "UPDATE jobs SET updated_at = CASE WHEN source IS NOT ?1 OR source_external_id IS NOT ?2 OR company_id IS NOT ?3 OR title IS NOT ?4 OR location IS NOT COALESCE(?5, location) OR is_new_from_watch IS NOT 0 OR watch_disposition IS NOT 'saved' OR watch_filtered IS NOT ?6 THEN ?7 ELSE updated_at END, source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0, watch_filtered=?6 WHERE id=?8",
                     params![
                         watch.provider,
                         remote.external_id,
@@ -248,7 +248,7 @@ fn apply_watch_sync_inner(
                 .map_err(map_sqlite)?;
             } else {
                 conn.execute(
-                    "UPDATE jobs SET source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0, updated_at=?6 WHERE id=?7",
+                    "UPDATE jobs SET updated_at = CASE WHEN source IS NOT ?1 OR source_external_id IS NOT ?2 OR company_id IS NOT ?3 OR title IS NOT ?4 OR location IS NOT COALESCE(?5, location) OR is_new_from_watch IS NOT 0 OR watch_disposition IS NOT 'saved' THEN ?6 ELSE updated_at END, source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0 WHERE id=?7",
                     params![
                         watch.provider,
                         remote.external_id,
@@ -326,9 +326,11 @@ fn apply_watch_sync_inner(
             )
             .map_err(map_sqlite)?;
         } else {
+            // The miss counter is internal bookkeeping, not a user-visible
+            // field, so it must not bump `updated_at`.
             conn.execute(
-                "UPDATE jobs SET missing_from_sync_count=?1, updated_at=?2 WHERE id=?3",
-                params![next_missing, synced_at, local.id],
+                "UPDATE jobs SET missing_from_sync_count=?1 WHERE id=?2",
+                params![next_missing, local.id],
             )
             .map_err(map_sqlite)?;
         }
@@ -588,6 +590,108 @@ mod tests {
             )
             .unwrap();
         assert_eq!(location.as_deref(), Some("San Francisco, CA"));
+    }
+
+    const SENTINEL_UPDATED_AT: &str = "2000-01-01T00:00:00.000Z";
+
+    fn updated_at_for(connection: &Connection, external_id: &str) -> String {
+        connection
+            .query_row(
+                "SELECT updated_at FROM jobs WHERE source_external_id = ?1",
+                params![external_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn pin_updated_at(connection: &Connection) {
+        connection
+            .execute(
+                "UPDATE jobs SET updated_at = ?1",
+                params![SENTINEL_UPDATED_AT],
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn resync_with_identical_data_leaves_updated_at_unchanged() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Stable Co", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "stable-co").unwrap();
+        let role = AtsJob {
+            external_id: "role-1".into(),
+            title: "Platform Engineer".into(),
+            url: "https://boards.greenhouse.io/stable-co/jobs/1".into(),
+            location: Some("Remote".into()),
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        pin_updated_at(&connection);
+
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role])).unwrap();
+
+        assert_eq!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
+    }
+
+    #[test]
+    fn resync_with_changed_title_or_location_bumps_updated_at() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Change Co", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "change-co").unwrap();
+        let role = AtsJob {
+            external_id: "role-1".into(),
+            title: "Platform Engineer".into(),
+            url: "https://boards.greenhouse.io/change-co/jobs/1".into(),
+            location: Some("Remote".into()),
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        pin_updated_at(&connection);
+
+        let retitled = AtsJob {
+            title: "Staff Platform Engineer".into(),
+            ..role.clone()
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![retitled.clone()])).unwrap();
+        assert_ne!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
+
+        pin_updated_at(&connection);
+        let moved = AtsJob {
+            location: Some("New York, NY".into()),
+            ..retitled
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![moved])).unwrap();
+        assert_ne!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
+    }
+
+    #[test]
+    fn missing_role_counter_does_not_bump_updated_at_until_it_deactivates() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Gone Co", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "gone-co").unwrap();
+        let role = AtsJob {
+            external_id: "role-1".into(),
+            title: "Platform Engineer".into(),
+            url: "https://boards.greenhouse.io/gone-co/jobs/1".into(),
+            location: None,
+        };
+        let other = AtsJob {
+            external_id: "role-2".into(),
+            title: "Designer".into(),
+            url: "https://boards.greenhouse.io/gone-co/jobs/2".into(),
+            location: None,
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role, other.clone()])).unwrap();
+        pin_updated_at(&connection);
+
+        // First miss only increments the internal counter.
+        apply_watch_sync(&connection, &watch.id, Ok(vec![other.clone()])).unwrap();
+        assert_eq!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
+        assert_eq!(updated_at_for(&connection, "role-2"), SENTINEL_UPDATED_AT);
+
+        // Second miss flips posting_state to inactive: a real change.
+        apply_watch_sync(&connection, &watch.id, Ok(vec![other])).unwrap();
+        assert_ne!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
+        assert_eq!(updated_at_for(&connection, "role-2"), SENTINEL_UPDATED_AT);
     }
 }
 

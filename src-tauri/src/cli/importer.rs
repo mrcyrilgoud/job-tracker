@@ -661,8 +661,13 @@ mod tests {
             .keys()
             .cloned()
             .collect::<Vec<_>>();
+        // The payload must have exactly these 8 top-level keys. Order is not
+        // significant to the contract, so compare as a sorted set (serde_json's
+        // preserve_order now serializes derived structs in field order).
+        let mut sorted = keys.clone();
+        sorted.sort();
         assert_eq!(
-            keys,
+            sorted,
             vec![
                 "applied",
                 "conflicts",
@@ -672,6 +677,20 @@ mod tests {
                 "unchanged",
                 "unmatched",
                 "warnings"
+            ]
+        );
+        // Serialized order follows the struct declaration (documented order).
+        assert_eq!(
+            keys,
+            vec![
+                "dryRun",
+                "applied",
+                "unchanged",
+                "unmatched",
+                "conflicts",
+                "invalid",
+                "warnings",
+                "failed"
             ]
         );
         assert_eq!(

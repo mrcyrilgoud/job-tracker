@@ -187,6 +187,8 @@ impl ListJobsArgs {
             is_archived: self.is_archived,
             min_company_stability,
             min_employment_stability,
+            // CLI-only `--updated-since`; the IPC/Jobs page does not use it.
+            updated_since: None,
             limit: self.limit,
         })
     }

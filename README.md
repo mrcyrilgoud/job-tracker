@@ -165,11 +165,28 @@ jt list --search "Staff" --favorites --json
 jt list --search "Remote" --json                 # Also searches location, careers URL, and job history
 jt watches list --search "distributed systems" --new-only --json
 
+# Compact reads (prefer for token savings; --compact / --fields apply to --json only)
+jt list --json --compact                          # flat rows: id, companyName, title, status, canonicalUrl, scores, updatedAt
+jt list --json --fields id,canonicalUrl,status,updatedAt
+jt list --json --updated-since 2026-11-01         # only jobs with updatedAt >= bound (date or ISO-8601)
+jt get <job_id_or_url> --json --compact
+jt watches list --new-only --json                 # compact by default
+jt watches list --new-only --json --full          # legacy nested payload
+
 # Pipeline overview
 jt stats --json
 
 # View job details and event history
 jt get <job_id_or_url> --json
+
+# Cheap URL de-dupe, including archived and closed jobs.
+# Exit 0 if every URL is tracked, 1 if any is not, 2 if the check cannot run.
+jt exists "https://boards.greenhouse.io/stripe/jobs/12345" --json
+jt exists "https://example.com/a" "https://example.com/b/?utm_source=x" --json
+jt exists --stdin --json <<'EOF'
+https://example.com/a
+https://example.com/b/
+EOF
 
 # Add job by URL (auto-scrapes title, company, location)
 jt add "https://boards.greenhouse.io/stripe/jobs/12345" --status wishlist --notes "Referred by Alex" --json
