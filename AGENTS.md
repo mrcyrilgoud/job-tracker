@@ -59,6 +59,10 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Compact detail | `jt get <id_or_url> --json --compact` |
 | Add from URL | `jt add "<url>" --status wishlist --notes "…" --json` |
 | Status / applied date | `jt update <id> --status applied --applied-at today --json` |
+| Same flags on several jobs | `jt update <id1> <id2> --status applied --json` |
+| Apply a JSONL triage file | `jt apply --file triage.jsonl --json` |
+| Plan a JSONL file without writing | `jt apply --file triage.jsonl --dry-run --json` |
+| Apply stdin, keep later rows after a bad row | `jt apply --file - --continue-on-error --json` |
 | Application ease (1–5, 5 = easiest; null if unset) | `jt update <id> --application-ease 4 --json` |
 | Company stability (company-wide, 1–5, 5 = most stable; null if unscored) | `jt update <id> --company-stability 4 --json` |
 | Employment stability (company-wide, 1–5, 5 = most secure; null if unscored) | `jt update <id> --employment-stability 4 --json` |
@@ -68,6 +72,12 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Watch triage (compact by default) | `jt watches list --new-only --json` |
 | Watch triage, full payload | `jt watches list --new-only --json --full` |
 | Full sync cycle | `jt sync --json` (or `--run-jobs`) |
+
+One-target `jt update` is unchanged: same `JobDetail` JSON (or the same human text), one CSV refresh, and no batch backup. `--dry-run`, `--continue-on-error`, and `--no-backup` are rejected on a single target and write nothing.
+
+Two or more `jt update` targets, and every `jt apply`, share one transaction, one CSV rewrite after commit, and one pre-write copy of the full database under `<data_dir>/backups/` (about 117 MB until a separate history-retention change lands). `--no-backup` skips that copy. `--dry-run` resolves and validates but does not write SQLite, refresh the CSV, or take a backup. `--continue-on-error` commits the rows that succeed; the default rolls the whole batch back on the first error.
+
+`jt apply` cannot delete jobs. A JSONL `delete` key is a row error and does not remove the job. Permanent deletion remains `jt delete <id> [<id>...] --yes`. Do not pass `-f` / `--favorite`, and do not put `"favorite": true` in JSONL, unless the human explicitly asked to favorite. A status or score change does not favorite the job.
 
 `jt exists <url> [<url> ...]` answers whether a posting URL is already tracked without listing every job. It normalizes each URL with the same canonical-URL logic used when storing jobs and resolving `jt get <url>`, then matches `canonical_url`. An exact match on the stored raw `url` is the fallback. Archived and closed jobs are included, and a match reports that job's `status`. The command is read-only: it does not create a database, migrate, write rows, refresh the CSV mirror, or report backfill conflicts. `--stdin` appends newline-separated URLs (blank lines are ignored). With `--json`, one URL prints an object `{"url", "canonicalUrl", "exists", "id", "status"}` (`id` and `status` are omitted when `exists` is false; `canonicalUrl` is null when the input does not parse as a URL). Several URLs print a JSON array of those objects, in input order. Exit 0 when every URL is tracked, 1 when any is not, and 2 when the check cannot run (database missing or unreadable, stdin unreadable, or more than one job matches). Argument-parsing failures still use the CLI parser's existing exit status. A URL that fails normalization is not tracked and counts toward exit 1.
 
@@ -82,9 +92,9 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 - Flags apply to `--json` only; table output is unchanged. `jt list | head` and other early-closed pipes now exit 0 instead of panicking.
 - For a quick "is this posting already tracked?" check use `jt exists <url>` (above); use `jt get <url> --json` to resolve a full record by canonical URL, id, id prefix, or URL substring.
 
-`closed` is a normal persisted status: setting it (GUI, `jt update --status closed`, or a CSV row) keeps the job, records a `status_changed` event, preserves history, round-trips through CSV, and is counted in stats / `jt list --status closed`. It no longer deletes the job. Archiving (`archived`) is separate. Permanent deletion is `jt delete <id> --yes` (or the explicit Delete action in the app). Pass `--yes` so the command does not prompt; a missing or ambiguous id deletes nothing and exits nonzero.
+`closed` is a normal persisted status: setting it (GUI, `jt update --status closed`, or a CSV row) keeps the job, records a `status_changed` event, preserves history, round-trips through CSV, and is counted in stats / `jt list --status closed`. It no longer deletes the job. Archiving (`archived`) is separate. Permanent deletion is `jt delete <id> [<id>...] --yes` (or the explicit Delete action in the app) and is not available through `jt apply`. Pass `--yes` so the command does not prompt; a missing or ambiguous id deletes nothing and exits nonzero.
 
-Do **not** pass `-f` / `--favorite` unless the human explicitly asked to favorite. Prefer leaving favorites for manual UI use.
+Do **not** pass `-f` / `--favorite`, and do not put `"favorite": true` in JSONL, unless the human explicitly asked to favorite. Prefer leaving favorites for manual UI use. A batch status or score update leaves `is_favorite` unchanged.
 
 Application ease is a per-job score for how easy that posting is to apply to: `jt update <id> --application-ease 1..5 --json`. `5` is easiest. Omit the flag to leave the stored score unchanged. `--clear-application-ease` sets it back to null. `jt get` and `jt list --json` return it as `applicationEase` (`null` when unscored). It does not favorite the job.
 

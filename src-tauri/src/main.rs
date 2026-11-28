@@ -21,10 +21,6 @@ fn main() {
         Ok(cli) => {
             let json = cli.json;
             let quiet = cli.quiet;
-            let score_import = matches!(
-                &cli.command,
-                Some(job_tracker_lib::cli::args::Commands::Scores(_))
-            );
             // If explicit CLI command or --run-jobs flag was provided, run the CLI
             if cli.command.is_some() || cli.run_jobs {
                 let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
@@ -36,7 +32,14 @@ fn main() {
                     Ok(0) => {}
                     Ok(code) => std::process::exit(code),
                     Err(e) => {
-                        if json && (!score_import || e.code_parts().code != "score_import_failed") {
+                        // Score import and batch summaries are already the JSON
+                        // payload. A second error object would break
+                        // `--quiet --json` printing only that object.
+                        if json
+                            && !job_tracker_lib::cli::suppresses_followup_json_error(
+                                &e.code_parts().code,
+                            )
+                        {
                             job_tracker_lib::cli::output::print_json_error(&e);
                         }
                         if !quiet {

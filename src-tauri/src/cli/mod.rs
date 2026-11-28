@@ -1,3 +1,4 @@
+pub mod apply;
 pub mod args;
 pub mod handlers;
 pub mod importer;
@@ -58,6 +59,21 @@ fn open_cli_connection(paths: &DataPaths) -> AppResult<Connection> {
     Ok(conn)
 }
 
+/// `jt scores import` already printed its summary. `main` must not add a second
+/// JSON error object.
+pub const SCORE_IMPORT_FAILED_CODE: &str = "score_import_failed";
+
+/// A batch update or `jt apply` already printed its summary. `main` must not
+/// add a second JSON error object (`--quiet --json` is only that summary).
+pub const BATCH_UPDATE_FAILED_CODE: &str = "batch_update_failed";
+
+/// True when the command already printed the only JSON object the caller
+/// should see. Backup I/O failures and one-target update errors stay false so
+/// they still get the normal error envelope.
+pub fn suppresses_followup_json_error(code: &str) -> bool {
+    matches!(code, SCORE_IMPORT_FAILED_CODE | BATCH_UPDATE_FAILED_CODE)
+}
+
 /// Exit status for a CLI failure. `jt exists` uses 2 so exit 1 stays reserved
 /// for "at least one URL is not tracked". Every other command keeps exit 1.
 pub const EXISTS_CHECK_FAILED_EXIT_CODE: i32 = 2;
@@ -88,7 +104,7 @@ fn open_cli_readonly_connection(paths: &DataPaths) -> AppResult<Connection> {
     Ok(conn)
 }
 
-fn open_cli_connection_for_command(
+pub(crate) fn open_cli_connection_for_command(
     paths: &DataPaths,
     json: bool,
     quiet: bool,
@@ -189,6 +205,11 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
             let conn = open_cli_connection_for_command(&paths, json, quiet)?;
             handlers::handle_update(&conn, &paths, args, json, quiet)?;
         }
+        Commands::Apply(args) => {
+            // Apply reads the JSONL file first, then opens SQLite itself.
+            // A missing file must not create or migrate the database.
+            handlers::handle_apply(&paths, args, json, quiet)?;
+        }
         Commands::Delete(args) => {
             let conn = open_cli_connection_for_command(&paths, json, quiet)?;
             let stdin_is_terminal = std::io::stdin().is_terminal();
@@ -229,6 +250,7 @@ mod tests {
     use crate::models::EMPLOYMENT_STABILITY_RANGE_MESSAGE;
     use clap::Parser;
     use rusqlite::Connection;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_list_args() {
@@ -455,7 +477,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Some(Commands::Update(args)) => {
-                assert_eq!(args.target, "job_123");
+                assert_eq!(args.targets, vec!["job_123".to_string()]);
                 assert_eq!(args.status.as_deref(), Some("interviewing"));
                 assert_eq!(args.description.as_deref(), Some("Updated role scope"));
                 assert!(args.favorite);
@@ -464,8 +486,161 @@ mod tests {
                 assert!(!args.clear_appeal);
                 assert_eq!(args.application_ease, None);
                 assert!(!args.clear_application_ease);
+                assert!(!args.dry_run);
+                assert!(!args.continue_on_error);
+                assert!(!args.no_backup);
             }
             _ => panic!("Expected Update command"),
+        }
+    }
+
+    #[test]
+    fn parses_update_multiple_targets_and_batch_flags() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "update",
+            "job_abc",
+            "job_def",
+            "--status",
+            "applied",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Update(args)) => {
+                assert_eq!(
+                    args.targets,
+                    vec!["job_abc".to_string(), "job_def".to_string()]
+                );
+                assert_eq!(args.status.as_deref(), Some("applied"));
+                assert!(args.dry_run);
+                assert!(!args.continue_on_error);
+                assert!(!args.no_backup);
+                assert!(!args.favorite);
+            }
+            _ => panic!("Expected Update command"),
+        }
+
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let update_help = cmd
+            .find_subcommand_mut("update")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        for needle in [
+            "Repeat to apply the same flags to several jobs",
+            "same flags to every job",
+            "--dry-run",
+            "--continue-on-error",
+            "--no-backup",
+        ] {
+            assert!(
+                update_help.contains(needle),
+                "update help missing {needle:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_apply_file_and_stdin() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "apply",
+            "--file",
+            "triage.jsonl",
+            "--continue-on-error",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Apply(args)) => {
+                assert_eq!(args.file, std::path::PathBuf::from("triage.jsonl"));
+                assert!(args.continue_on_error);
+                assert!(!args.dry_run);
+                assert!(!args.no_backup);
+            }
+            _ => panic!("Expected Apply command"),
+        }
+
+        let stdin = Cli::try_parse_from(["job-tracker", "apply", "--file", "-"]).unwrap();
+        match stdin.command {
+            Some(Commands::Apply(args)) => {
+                assert_eq!(args.file, std::path::PathBuf::from("-"));
+                assert!(!args.dry_run);
+                assert!(!args.continue_on_error);
+                assert!(!args.no_backup);
+            }
+            _ => panic!("Expected Apply command"),
+        }
+
+        let short = Cli::try_parse_from(["job-tracker", "apply", "-F", "-"]).unwrap();
+        match short.command {
+            Some(Commands::Apply(args)) => {
+                assert_eq!(args.file, std::path::PathBuf::from("-"));
+            }
+            _ => panic!("Expected Apply command"),
+        }
+
+        assert!(Cli::try_parse_from(["job-tracker", "apply"]).is_err());
+    }
+
+    fn flatten_help(help: &str) -> String {
+        help.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn update_and_apply_help_describe_batch_backup_and_no_delete() {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        let update_help = flatten_help(
+            &cmd.find_subcommand_mut("update")
+                .unwrap()
+                .render_long_help()
+                .to_string(),
+        );
+        for needle in [
+            "same flags to every job",
+            "one transaction",
+            "one CSV rewrite",
+            "about 117 MB",
+            "history-retention",
+            "--no-backup",
+            "--dry-run",
+            "--continue-on-error",
+            "does not delete",
+            "jt delete",
+            "unless --favorite or --unfavorite is explicit",
+        ] {
+            assert!(
+                update_help.contains(needle),
+                "update help missing {needle:?}\n{update_help}"
+            );
+        }
+
+        let mut cmd = Cli::command();
+        let apply_help = flatten_help(
+            &cmd.find_subcommand_mut("apply")
+                .unwrap()
+                .render_long_help()
+                .to_string(),
+        );
+        for needle in [
+            "one transaction",
+            "one CSV rewrite",
+            "about 117 MB",
+            "history-retention",
+            "--no-backup",
+            "--dry-run",
+            "--continue-on-error",
+            "cannot delete",
+            "jt delete",
+            "omitted favorite key does not change is_favorite",
+        ] {
+            assert!(
+                apply_help.contains(needle),
+                "apply help missing {needle:?}\n{apply_help}"
+            );
         }
     }
 
@@ -681,7 +856,10 @@ mod tests {
 
         // 3. Update job (including description)
         let update_args = UpdateArgs {
-            target: job_id.clone(),
+            targets: vec![job_id.clone()],
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
             status: Some("interviewing".to_string()),
             applied_at: Some("today".to_string()),
             notes: None,
@@ -825,7 +1003,10 @@ mod tests {
 
         // 10. Set, export, and clear overall appeal without touching favorite.
         let set_appeal = UpdateArgs {
-            target: job_id.clone(),
+            targets: vec![job_id.clone()],
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
             status: None,
             applied_at: None,
             notes: None,
@@ -882,7 +1063,10 @@ mod tests {
         assert_eq!(parsed[1][ease_idx], "");
 
         let clear_appeal = UpdateArgs {
-            target: job_id.clone(),
+            targets: vec![job_id.clone()],
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
             status: None,
             applied_at: None,
             notes: None,
@@ -921,7 +1105,10 @@ mod tests {
 
         // 11. Set and clear application ease without touching favorite or appeal.
         let set_ease = UpdateArgs {
-            target: job_id.clone(),
+            targets: vec![job_id.clone()],
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
             status: None,
             applied_at: None,
             notes: None,
@@ -972,7 +1159,10 @@ mod tests {
         assert_eq!(eased_rows[1][ease_idx], "2");
 
         let clear_ease = UpdateArgs {
-            target: job_id.clone(),
+            targets: vec![job_id.clone()],
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
             status: None,
             applied_at: None,
             notes: None,
@@ -1247,7 +1437,10 @@ mod tests {
             &conn,
             &paths,
             UpdateArgs {
-                target: job_id.clone(),
+                targets: vec![job_id.clone()],
+                dry_run: false,
+                continue_on_error: false,
+                no_backup: false,
                 status: Some("closed".to_string()),
                 applied_at: None,
                 notes: None,
@@ -1311,6 +1504,1007 @@ mod tests {
             Commands::Update(args) => args,
             _ => panic!("Expected Update command"),
         }
+    }
+
+    #[test]
+    fn single_target_rejects_batch_only_flags_without_writing() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp_dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        migrate::migrate(&conn).unwrap();
+        let job_id = insert_job(&conn, "https://example.com/jobs/one-flag", "One role");
+
+        for flag in ["--dry-run", "--continue-on-error", "--no-backup"] {
+            let err = handlers::handle_update(
+                &conn,
+                &paths,
+                update_args(&[&job_id, "--status", "applied", flag]),
+                true,
+                true,
+            )
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains(flag), "expected {flag} in {message}");
+        }
+
+        let job = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "wishlist");
+        assert!(!paths.data_dir.join("backups").exists());
+    }
+
+    fn batch_fixture() -> (tempfile::TempDir, DataPaths, Connection) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp_dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        migrate::migrate(&conn).unwrap();
+        handlers::reset_csv_sync_count();
+        (temp_dir, paths, conn)
+    }
+
+    fn seed_csv(conn: &Connection, paths: &DataPaths) {
+        crate::jobs::csv::export_jobs_csv(conn, &paths.jobs_csv_path, None).unwrap();
+    }
+
+    fn csv_text(paths: &DataPaths) -> String {
+        std::fs::read_to_string(&paths.jobs_csv_path).unwrap()
+    }
+
+    fn job_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn job_status(conn: &Connection, job_id: &str) -> String {
+        crate::jobs::service::get_job_by_id(conn, job_id)
+            .unwrap()
+            .unwrap()
+            .status
+    }
+
+    fn status_changed_count(conn: &Connection, job_id: &str) -> i64 {
+        event_type_count(conn, job_id, "status_changed")
+    }
+
+    fn event_type_count(conn: &Connection, job_id: &str, event_type: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM job_events WHERE job_id = ?1 AND type = ?2",
+            rusqlite::params![job_id, event_type],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn apply_command(file: &str, extra: &[&str]) -> ApplyArgs {
+        let mut argv = vec!["job-tracker", "apply", "--file", file];
+        argv.extend_from_slice(extra);
+        match Cli::try_parse_from(argv).unwrap().command.unwrap() {
+            Commands::Apply(args) => args,
+            _ => panic!("Expected Apply command"),
+        }
+    }
+
+    fn assert_batch_connection_closed(conn: &Connection) {
+        assert!(conn.is_autocommit());
+        assert!(
+            conn.execute_batch("RELEASE batch_row").is_err(),
+            "batch_row savepoint was left open"
+        );
+    }
+
+    fn backup_names(paths: &DataPaths) -> Vec<String> {
+        let dir = paths.data_dir.join("backups");
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        names
+    }
+
+    fn backup_main_files(paths: &DataPaths) -> Vec<std::path::PathBuf> {
+        let dir = paths.data_dir.join("backups");
+        let mut files = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("job-tracker-") && name.ends_with(".db") {
+                    files.push(entry.path());
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn sidecar(path: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(suffix);
+        std::path::PathBuf::from(name)
+    }
+
+    fn assert_timestamped_backup(path: &std::path::Path) {
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("");
+        assert!(
+            name.starts_with("job-tracker-") && name.ends_with(".db") && !name.contains(':'),
+            "backup path {name} is not a filesystem-safe timestamped name"
+        );
+        let stamp = name
+            .trim_start_matches("job-tracker-")
+            .trim_end_matches(".db");
+        assert!(
+            stamp.contains('T') && stamp.contains('Z'),
+            "backup stamp {stamp} is not ISO-like"
+        );
+    }
+
+    /// Row failures already printed the summary. The error code is what stops
+    /// `main` from printing a second JSON object.
+    fn batch_summary_failure(err: crate::error::AppError) -> (String, serde_json::Value) {
+        let parts = err.code_parts();
+        assert_eq!(parts.code, super::BATCH_UPDATE_FAILED_CODE, "{err}");
+        assert_eq!(parts.category, "summary");
+        assert!(super::suppresses_followup_json_error(&parts.code));
+        let summary = handlers::take_batch_summary().expect("printed batch summary");
+        (parts.message, summary)
+    }
+
+    #[test]
+    fn batch_update_two_ids_writes_two_status_events_and_one_csv() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/batch-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/batch-2", "Second role");
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--status", "applied", "--no-backup"]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_batch_connection_closed(&conn);
+        assert!(!paths.data_dir.join("backups").exists());
+        let summary = handlers::take_batch_summary().expect("batch summary");
+        assert_eq!(summary["dryRun"], false);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 2);
+        assert_eq!(summary["failed"], 0);
+        let results = summary["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|row| row["ok"] == true && row["error"].is_null()));
+        assert_eq!(job_count(&conn), 2);
+        for id in [&first, &second] {
+            let job = crate::jobs::service::get_job_by_id(&conn, id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(job.status, "applied");
+            assert!(!job.is_favorite);
+            assert_eq!(status_changed_count(&conn, id), 1);
+            assert_eq!(csv_cell(&paths, id, "status"), "applied");
+        }
+    }
+
+    /// Req 9.4: a status/score batch leaves stored favorites alone unless
+    /// `--favorite` or a JSONL `favorite` key is explicit.
+    #[test]
+    fn batch_status_and_score_leaves_favorites_unless_explicit() {
+        let (_temp, paths, conn) = batch_fixture();
+        let favorited = insert_job(&conn, "https://example.com/jobs/fav-keep", "Favorited role");
+        let plain = insert_job(&conn, "https://example.com/jobs/fav-plain", "Plain role");
+        let explicit = insert_job(
+            &conn,
+            "https://example.com/jobs/fav-explicit",
+            "Explicit role",
+        );
+        crate::jobs::service::set_job_favorite(&conn, &favorited, true).unwrap();
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &favorited,
+                &plain,
+                "--status",
+                "applied",
+                "--application-ease",
+                "4",
+                "--no-backup",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert!(!paths.data_dir.join("backups").exists());
+        let summary = handlers::take_batch_summary().expect("status batch summary");
+        assert_eq!(summary["applied"], 2);
+        assert_eq!(summary["failed"], 0);
+
+        let kept = crate::jobs::service::get_job_by_id(&conn, &favorited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status, "applied");
+        assert_eq!(kept.application_ease, Some(4));
+        assert!(kept.is_favorite);
+        assert_eq!(event_type_count(&conn, &favorited, "favorited"), 1);
+        assert_eq!(event_type_count(&conn, &favorited, "unfavorited"), 0);
+        assert_eq!(csv_cell(&paths, &favorited, "status"), "applied");
+        assert_eq!(csv_cell(&paths, &favorited, "application_ease"), "4");
+
+        let still_plain = crate::jobs::service::get_job_by_id(&conn, &plain)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_plain.status, "applied");
+        assert_eq!(still_plain.application_ease, Some(4));
+        assert!(!still_plain.is_favorite);
+        assert_eq!(event_type_count(&conn, &plain, "favorited"), 0);
+        assert_eq!(csv_cell(&paths, &plain, "status"), "applied");
+        assert_eq!(csv_cell(&paths, &plain, "application_ease"), "4");
+
+        let untouched = crate::jobs::service::get_job_by_id(&conn, &explicit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.status, "wishlist");
+        assert!(!untouched.is_favorite);
+        assert_eq!(job_count(&conn), 3);
+
+        handlers::reset_csv_sync_count();
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &plain,
+                &explicit,
+                "--favorite",
+                "--appeal",
+                "3",
+                "--no-backup",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(handlers::csv_sync_count(), 1);
+        for id in [&plain, &explicit] {
+            let job = crate::jobs::service::get_job_by_id(&conn, id)
+                .unwrap()
+                .unwrap();
+            assert!(job.is_favorite, "{id}");
+            assert_eq!(job.appeal, Some(3), "{id}");
+            assert_eq!(event_type_count(&conn, id, "favorited"), 1, "{id}");
+        }
+        let still_kept = crate::jobs::service::get_job_by_id(&conn, &favorited)
+            .unwrap()
+            .unwrap();
+        assert!(still_kept.is_favorite);
+        assert_eq!(still_kept.appeal, None);
+        assert_eq!(still_kept.status, "applied");
+        assert_eq!(still_kept.application_ease, Some(4));
+
+        let omitted = insert_job(&conn, "https://example.com/jobs/fav-omit", "Omitted role");
+        let marked = insert_job(&conn, "https://example.com/jobs/fav-mark", "Marked role");
+        handlers::reset_csv_sync_count();
+        let text = format!(
+            "{{\"id\":\"{favorited}\",\"status\":\"interviewing\"}}\n\
+             {{\"id\":\"{omitted}\",\"status\":\"closed\",\"applicationEase\":2}}\n\
+             {{\"id\":\"{marked}\",\"favorite\":true,\"appeal\":5}}\n"
+        );
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &text,
+            &apply_command("favorites.jsonl", &["--no-backup"]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert!(!paths.data_dir.join("backups").exists());
+        assert_eq!(job_count(&conn), 5);
+        let summary = handlers::take_batch_summary().expect("apply summary");
+        assert_eq!(summary["applied"], 3);
+        assert_eq!(summary["failed"], 0);
+
+        let after_favorited = crate::jobs::service::get_job_by_id(&conn, &favorited)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_favorited.status, "interviewing");
+        assert!(after_favorited.is_favorite);
+        assert_eq!(after_favorited.application_ease, Some(4));
+        assert_eq!(event_type_count(&conn, &favorited, "favorited"), 1);
+
+        let after_omitted = crate::jobs::service::get_job_by_id(&conn, &omitted)
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_omitted.status, "closed");
+        assert_eq!(after_omitted.application_ease, Some(2));
+        assert!(!after_omitted.is_favorite);
+        assert_eq!(event_type_count(&conn, &omitted, "favorited"), 0);
+
+        let after_marked = crate::jobs::service::get_job_by_id(&conn, &marked)
+            .unwrap()
+            .unwrap();
+        assert!(after_marked.is_favorite);
+        assert_eq!(after_marked.appeal, Some(5));
+        assert_eq!(after_marked.status, "wishlist");
+        assert_eq!(event_type_count(&conn, &marked, "favorited"), 1);
+        assert_batch_connection_closed(&conn);
+    }
+
+    #[test]
+    fn batch_all_or_nothing_missing_target_leaves_db_and_csv_untouched() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/miss-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/miss-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, "missing-job", &second, "--status", "applied"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+
+        let (message, summary) = batch_summary_failure(err);
+        assert!(message.contains("missing-job"), "{message}");
+        assert_eq!(summary["dryRun"], false);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        assert_eq!(summary["failed"], 3);
+        let results = summary["results"].as_array().unwrap();
+        let missing = results
+            .iter()
+            .find(|row| row["target"] == "missing-job")
+            .unwrap();
+        assert_eq!(missing["ok"], false);
+        assert!(missing["error"].as_str().unwrap().contains("missing-job"));
+        assert!(results.iter().all(|row| row["ok"] == false));
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(status_changed_count(&conn, &first), 0);
+        assert_eq!(status_changed_count(&conn, &second), 0);
+        assert_eq!(job_count(&conn), 2);
+        assert_batch_connection_closed(&conn);
+        assert!(!paths.data_dir.join("backups").exists());
+    }
+
+    #[test]
+    fn batch_all_or_nothing_write_failure_rolls_back_and_skips_csv() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/roll-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/roll-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+
+        let text = format!(
+            "{{\"id\":\"{first}\",\"status\":\"applied\"}}\n{{\"id\":\"{second}\",\"company\":\" \"}}\n"
+        );
+        let err = handlers::apply_text(
+            &conn,
+            &paths,
+            &text,
+            &apply_command("batch.jsonl", &[]),
+            true,
+            true,
+        )
+        .unwrap_err();
+
+        let (message, summary) = batch_summary_failure(err);
+        assert!(
+            message.contains("Company name cannot be empty"),
+            "{message}"
+        );
+        let results = summary["results"].as_array().unwrap();
+        assert!(results.iter().any(|row| {
+            !row["ok"].as_bool().unwrap()
+                && row["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Company name cannot be empty")
+        }));
+        assert_eq!(summary["applied"], 0);
+        assert!(summary["failed"].as_u64().unwrap() >= 1);
+        // The copy is taken before BEGIN, so a later rollback still leaves one backup.
+        let backups = backup_main_files(&paths);
+        assert_eq!(backups.len(), 1, "{:?}", backup_names(&paths));
+        assert_timestamped_backup(&backups[0]);
+        assert_eq!(summary["backupPath"], backups[0].display().to_string());
+        assert_eq!(backup_names(&paths).len(), 1);
+        let snapshot = Connection::open(&backups[0]).unwrap();
+        assert_eq!(job_status(&snapshot, &first), "wishlist");
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(status_changed_count(&conn, &first), 0);
+        assert_eq!(job_count(&conn), 2);
+        assert_batch_connection_closed(&conn);
+    }
+
+    #[test]
+    fn batch_continue_on_error_commits_successes_and_syncs_csv_once() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/keep-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/keep-2", "Second role");
+        let third = insert_job(&conn, "https://example.com/jobs/keep-3", "Third role");
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+
+        let text = format!(
+            "{{\"id\":\"{first}\",\"status\":\"applied\"}}\n\
+             {{\"id\":\"missing-job\",\"status\":\"interviewing\"}}\n\
+             {{\"id\":\"{second}\",\"company\":\" \"}}\n\
+             {{\"id\":\"{third}\",\"status\":\"closed\"}}\n"
+        );
+        let err = handlers::apply_text(
+            &conn,
+            &paths,
+            &text,
+            &apply_command("batch.jsonl", &["--continue-on-error", "--no-backup"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+
+        let (message, summary) = batch_summary_failure(err);
+        assert!(message.contains("missing-job"), "{message}");
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 2);
+        assert_eq!(summary["failed"], 2);
+        let results = summary["results"].as_array().unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[0]["status"], "applied");
+        assert!(results[0]["error"].is_null());
+        assert_eq!(results[1]["ok"], false);
+        assert_eq!(results[1]["target"], "missing-job");
+        assert!(results[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("missing-job"));
+        assert_eq!(results[2]["ok"], false);
+        assert!(results[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("Company name cannot be empty"));
+        assert_eq!(results[3]["ok"], true);
+        assert_eq!(results[3]["status"], "closed");
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_eq!(job_status(&conn, &first), "applied");
+        assert_eq!(status_changed_count(&conn, &first), 1);
+        assert_eq!(csv_cell(&paths, &first, "status"), "applied");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(status_changed_count(&conn, &second), 0);
+        assert_eq!(csv_cell(&paths, &second, "status"), "wishlist");
+        assert_eq!(job_status(&conn, &third), "closed");
+        assert_eq!(status_changed_count(&conn, &third), 1);
+        assert_eq!(csv_cell(&paths, &third, "status"), "closed");
+        assert_eq!(job_count(&conn), 3);
+        assert_batch_connection_closed(&conn);
+        assert!(!paths.data_dir.join("backups").exists());
+    }
+
+    #[test]
+    fn apply_jsonl_delete_does_not_remove_the_job() {
+        let (temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/del-1", "Keep one");
+        let second = insert_job(&conn, "https://example.com/jobs/del-2", "Keep two");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        drop(conn);
+
+        let file = temp.path().join("delete.jsonl");
+        std::fs::write(
+            &file,
+            format!(
+                "{{\"id\":\"{first}\",\"delete\":true}}\n{{\"id\":\"{second}\",\"hard_delete\":true}}\n"
+            ),
+        )
+        .unwrap();
+        handlers::reset_csv_sync_count();
+        let err = handlers::handle_apply(
+            &paths,
+            apply_command(file.to_str().unwrap(), &[]),
+            true,
+            true,
+        )
+        .unwrap_err();
+
+        let (message, summary) = batch_summary_failure(err);
+        assert!(message.contains("cannot delete"), "{message}");
+        assert_eq!(summary["applied"], 0);
+        assert!(summary["backupPath"].is_null());
+        let results = summary["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|row| {
+            row["ok"] == false && row["error"].as_str().unwrap().contains("cannot delete")
+        }));
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert!(!paths.data_dir.join("backups").exists());
+        let conn = Connection::open(&paths.db_path).unwrap();
+        assert_eq!(job_count(&conn), 2);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+    }
+
+    #[test]
+    fn apply_closed_and_archive_keep_the_job() {
+        let (_temp, paths, conn) = batch_fixture();
+        let closed = insert_job(&conn, "https://example.com/jobs/closed-1", "Close role");
+        let archived = insert_job(&conn, "https://example.com/jobs/arch-1", "Archive role");
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+
+        let text = format!(
+            "{{\"id\":\"{closed}\",\"url\":\"https://example.com/jobs/closed-1\",\"status\":\"closed\"}}\n\
+             {{\"id\":\"{archived}\",\"archive\":true}}\n"
+        );
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &text,
+            &apply_command("batch.jsonl", &["--no-backup"]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_eq!(job_count(&conn), 2);
+        assert_eq!(job_status(&conn, &closed), "closed");
+        assert_eq!(status_changed_count(&conn, &closed), 1);
+        assert_eq!(csv_cell(&paths, &closed, "status"), "closed");
+        assert_eq!(job_status(&conn, &archived), "archived");
+        assert_eq!(status_changed_count(&conn, &archived), 1);
+        assert_eq!(csv_cell(&paths, &archived, "status"), "archived");
+        assert_batch_connection_closed(&conn);
+        assert!(!paths.data_dir.join("backups").exists());
+    }
+
+    #[test]
+    fn apply_id_and_url_must_resolve_to_the_same_job() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/same-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/same-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+
+        let disagree = format!(
+            "{{\"id\":\"{first}\",\"status\":\"applied\"}}\n\
+             {{\"id\":\"{first}\",\"url\":\"https://example.com/jobs/same-2\",\"status\":\"interviewing\"}}\n"
+        );
+        let err = handlers::apply_text(
+            &conn,
+            &paths,
+            &disagree,
+            &apply_command("batch.jsonl", &[]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (message, _summary) = batch_summary_failure(err);
+        assert!(message.contains("different jobs"), "{message}");
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+
+        handlers::reset_csv_sync_count();
+        let agree = format!(
+            "{{\"id\":\"{first}\",\"url\":\"https://example.com/jobs/same-1\",\"status\":\"applied\"}}\n"
+        );
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &agree,
+            &apply_command("batch.jsonl", &[]),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_eq!(job_status(&conn, &first), "applied");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(status_changed_count(&conn, &first), 1);
+        assert_eq!(job_count(&conn), 2);
+    }
+
+    #[test]
+    fn batch_dry_run_writes_nothing_and_duplicate_ids_reject_before_write() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/dry-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/dry-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--status", "applied", "--dry-run"]),
+            true,
+            true,
+        )
+        .unwrap();
+        let summary = handlers::take_batch_summary().expect("dry-run summary");
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        assert_eq!(summary["failed"], 0);
+        let results = summary["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|row| {
+            row["ok"] == true
+                && row["status"] == "applied"
+                && row["error"].is_null()
+                && row["id"].is_string()
+        }));
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &first,
+                "missing-job",
+                "--status",
+                "applied",
+                "--dry-run",
+                "--continue-on-error",
+            ]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (message, summary) = batch_summary_failure(err);
+        assert!(message.contains("missing-job"), "{message}");
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        let bad = summary["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["target"] == "missing-job")
+            .unwrap();
+        assert_eq!(bad["ok"], false);
+        assert!(bad["error"].as_str().unwrap().contains("missing-job"));
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &first, "--status", "applied", "--continue-on-error"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(&first), "{err}");
+        assert_ne!(err.code_parts().code, super::BATCH_UPDATE_FAILED_CODE);
+        assert!(!super::suppresses_followup_json_error(
+            &err.code_parts().code
+        ));
+        assert!(handlers::take_batch_summary().is_none());
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(status_changed_count(&conn, &first), 0);
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &first,
+                "https://example.com/jobs/dry-1",
+                "--status",
+                "interviewing",
+            ]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(&first), "{err}");
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert!(!paths.data_dir.join("backups").exists());
+        assert_batch_connection_closed(&conn);
+    }
+
+    #[test]
+    fn two_row_apply_creates_exactly_one_backup_and_writes_both_rows() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/bak-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/bak-2", "Second role");
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+        assert!(!PathBuf::from(format!("{}-wal", paths.db_path.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", paths.db_path.display())).exists());
+
+        let text = format!(
+            "{{\"id\":\"{first}\",\"status\":\"applied\"}}\n{{\"id\":\"{second}\",\"status\":\"interviewing\"}}\n"
+        );
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &text,
+            &apply_command("batch.jsonl", &[]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let backups = backup_main_files(&paths);
+        assert_eq!(backups.len(), 1, "{:?}", backup_names(&paths));
+        assert_eq!(backup_names(&paths).len(), 1);
+        assert_timestamped_backup(&backups[0]);
+        let summary = handlers::take_batch_summary().expect("batch summary");
+        assert_eq!(summary["dryRun"], false);
+        assert_eq!(summary["backupPath"], backups[0].display().to_string());
+        assert_eq!(summary["applied"], 2);
+        assert_eq!(summary["failed"], 0);
+        let results = summary["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results
+            .iter()
+            .all(|row| row["ok"] == true && row["error"].is_null()));
+        assert_eq!(results[0]["status"], "applied");
+        assert_eq!(results[1]["status"], "interviewing");
+
+        let snapshot = Connection::open(&backups[0]).unwrap();
+        assert_eq!(job_status(&snapshot, &first), "wishlist");
+        assert_eq!(job_status(&snapshot, &second), "wishlist");
+        assert_eq!(job_status(&conn, &first), "applied");
+        assert_eq!(job_status(&conn, &second), "interviewing");
+        assert_eq!(status_changed_count(&conn, &first), 1);
+        assert_eq!(status_changed_count(&conn, &second), 1);
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_eq!(csv_cell(&paths, &first, "status"), "applied");
+        assert_eq!(csv_cell(&paths, &second, "status"), "interviewing");
+        assert_eq!(job_count(&conn), 2);
+        assert_batch_connection_closed(&conn);
+    }
+
+    #[test]
+    fn backup_db_once_snapshots_wal_without_copying_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (v TEXT NOT NULL); INSERT INTO t (v) VALUES ('in-wal');",
+        )
+        .unwrap();
+
+        let raw = temp.path().join("raw-main.db");
+        std::fs::copy(&paths.db_path, &raw).unwrap();
+        let raw_conn = Connection::open(&raw).unwrap();
+        let raw_seen: Result<String, _> =
+            raw_conn.query_row("SELECT v FROM t", [], |row| row.get(0));
+        assert!(
+            raw_seen.as_deref() != Ok("in-wal"),
+            "fixture checkpointed the WAL into the main file, so this test no longer proves the snapshot includes uncheckpointed frames"
+        );
+
+        let dest = handlers::backup_db_once(&conn, &paths).unwrap();
+        assert_timestamped_backup(&dest);
+        assert!(!sidecar(&dest, "-wal").exists());
+        assert!(!sidecar(&dest, "-shm").exists());
+        let snap = Connection::open(&dest).unwrap();
+        let seen: String = snap
+            .query_row("SELECT v FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(seen, "in-wal");
+
+        conn.execute("UPDATE t SET v = 'after'", []).unwrap();
+        let still: String = Connection::open(&dest)
+            .unwrap()
+            .query_row("SELECT v FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(still, "in-wal");
+        assert_eq!(backup_main_files(&paths).len(), 1);
+    }
+
+    #[test]
+    fn no_backup_and_dry_run_create_no_backup_files() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/skip-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/skip-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--status", "applied", "--no-backup"]),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(backup_names(&paths).is_empty());
+        assert!(!paths.data_dir.join("backups").exists());
+        let summary = handlers::take_batch_summary().unwrap();
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 2);
+        assert_eq!(summary["failed"], 0);
+        assert_eq!(job_status(&conn, &first), "applied");
+        assert_eq!(handlers::csv_sync_count(), 1);
+
+        handlers::reset_csv_sync_count();
+        let csv_after_write = csv_text(&paths);
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--status", "closed", "--dry-run"]),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!paths.data_dir.join("backups").exists());
+        assert_eq!(csv_text(&paths), csv_after_write);
+        assert_eq!(job_status(&conn, &first), "applied");
+        assert_eq!(job_status(&conn, &second), "applied");
+        assert_eq!(handlers::csv_sync_count(), 0);
+        let dry = handlers::take_batch_summary().unwrap();
+        assert_eq!(dry["dryRun"], true);
+        assert!(dry["backupPath"].is_null());
+        assert_eq!(dry["applied"], 0);
+        assert_eq!(dry["failed"], 0);
+        assert_eq!(dry["results"].as_array().unwrap().len(), 2);
+        assert!(dry["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["ok"] == true && row["status"] == "closed" && row["error"].is_null()));
+        assert_eq!(csv_text(&paths), csv_after_write);
+        assert_ne!(before, csv_after_write);
+        assert_batch_connection_closed(&conn);
+    }
+
+    #[test]
+    fn backup_io_failure_aborts_before_any_row_write() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/io-1", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/io-2", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+        handlers::reset_csv_sync_count();
+        std::fs::write(paths.data_dir.join("backups"), b"not a directory").unwrap();
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--status", "applied"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+
+        let message = err.to_string();
+        assert!(message.contains("backup"), "{message}");
+        assert_ne!(err.code_parts().code, super::BATCH_UPDATE_FAILED_CODE);
+        assert!(!super::suppresses_followup_json_error(
+            &err.code_parts().code
+        ));
+        assert!(handlers::take_batch_summary().is_none());
+        assert_eq!(handlers::csv_sync_count(), 0);
+        assert_eq!(csv_text(&paths), before);
+        assert_eq!(job_status(&conn, &first), "wishlist");
+        assert_eq!(job_status(&conn, &second), "wishlist");
+        assert_eq!(status_changed_count(&conn, &first), 0);
+        assert_eq!(status_changed_count(&conn, &second), 0);
+        assert_eq!(job_count(&conn), 2);
+        assert_batch_connection_closed(&conn);
+        assert!(paths.data_dir.join("backups").is_file());
+    }
+
+    #[test]
+    fn single_target_update_does_not_create_a_backup() {
+        let (_temp, paths, conn) = batch_fixture();
+        let job_id = insert_job(&conn, "https://example.com/jobs/solo-backup", "Solo role");
+        seed_csv(&conn, &paths);
+        handlers::reset_csv_sync_count();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--status", "applied"]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(job_status(&conn, &job_id), "applied");
+        assert_eq!(status_changed_count(&conn, &job_id), 1);
+        assert_eq!(handlers::csv_sync_count(), 1);
+        assert_eq!(csv_cell(&paths, &job_id, "status"), "applied");
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(handlers::take_batch_summary().is_none());
+        assert_eq!(job_count(&conn), 1);
+
+        let printed = handlers::take_single_update_json().expect("one-target JSON");
+        for batch_key in ["dryRun", "backupPath", "applied", "failed", "results"] {
+            assert!(
+                printed.get(batch_key).is_none(),
+                "one-target JSON must be a JobDetail, not the batch envelope (has {batch_key})"
+            );
+        }
+        let detail: crate::models::JobDetail =
+            serde_json::from_value(printed).expect("one-target JSON is a JobDetail");
+        assert_eq!(detail.job.id, job_id);
+        assert_eq!(detail.job.status, "applied");
+        assert_eq!(detail.job.title, "Solo role");
+        assert_eq!(detail.company.name, "Acme");
+        assert!(detail.attached.is_empty());
+        assert!(detail
+            .events
+            .iter()
+            .any(|event| event.event_type == "status_changed"));
+    }
+
+    #[test]
+    fn followup_json_error_is_suppressed_only_after_a_summary() {
+        assert!(super::suppresses_followup_json_error(
+            super::BATCH_UPDATE_FAILED_CODE
+        ));
+        assert!(super::suppresses_followup_json_error(
+            super::SCORE_IMPORT_FAILED_CODE
+        ));
+        assert!(!super::suppresses_followup_json_error("error"));
+        assert!(!super::suppresses_followup_json_error("io"));
+    }
+
+    #[test]
+    fn apply_missing_file_does_not_create_a_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        let missing = temp.path().join("missing.jsonl");
+        let err = handlers::handle_apply(
+            &paths,
+            apply_command(missing.to_str().unwrap(), &[]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to read JSONL"), "{err}");
+        assert!(!paths.db_path.exists());
+        assert!(!paths.data_dir.join("backups").exists());
     }
 
     fn list_args(argv: &[&str]) -> ListArgs {

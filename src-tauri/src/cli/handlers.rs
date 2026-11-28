@@ -1,11 +1,20 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::json;
+#[cfg(test)]
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
+pub use crate::cli::apply::MappedUpdate;
+use crate::cli::apply::{
+    append_note_text, applied_at_from_cli_token, apply_row_target, input_from_apply_row,
+    parse_apply_jsonl, ApplyRow,
+};
 use crate::cli::args::{
-    AddArgs, DeleteArgs, DescriptionArgs, ExistsArgs, GetArgs, ListArgs, NoteArgs, UpdateArgs,
-    WatchCommands, WatchListArgs,
+    AddArgs, ApplyArgs, DeleteArgs, DescriptionArgs, ExistsArgs, GetArgs, ListArgs, NoteArgs,
+    UpdateArgs, WatchCommands, WatchListArgs,
 };
 use crate::cli::importer::{apply_import, format_summary, plan_import, ValidatedScoreFile};
 use crate::cli::output::{
@@ -26,7 +35,7 @@ use crate::jobs::service::{
     set_job_favorite, unarchive_job, update_job, validate_date_range, JobFilters, UpdateJobInput,
     JOB_COL_COUNT,
 };
-use crate::models::{is_job_status, JobListItem};
+use crate::models::{is_job_status, Job, JobDetail, JobListItem};
 use crate::runner::run_jobs_cycle_trigger;
 use crate::runs::model::Trigger;
 use crate::util::normalize_canonical_url;
@@ -319,7 +328,54 @@ pub fn handle_exists(conn: &Connection, args: ExistsArgs, json: bool) -> AppResu
     Ok(exists_status_code(&results))
 }
 
+#[cfg(test)]
+thread_local! {
+    static CSV_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static LAST_BATCH_SUMMARY: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_SINGLE_UPDATE_JSON: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_csv_sync_count() {
+    CSV_SYNC_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn csv_sync_count() -> usize {
+    CSV_SYNC_COUNT.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn take_batch_summary() -> Option<serde_json::Value> {
+    LAST_BATCH_SUMMARY.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn take_single_update_json() -> Option<serde_json::Value> {
+    LAST_SINGLE_UPDATE_JSON.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    })
+}
+
+/// One-target `--json` still prints a `JobDetail`. Tests read the same value
+/// `print_json` serializes; stdout itself is not available to libtest.
+fn emit_single_update_json(detail: &JobDetail) {
+    #[cfg(test)]
+    LAST_SINGLE_UPDATE_JSON.with(|slot| {
+        *slot.borrow_mut() = serde_json::to_string(detail).ok();
+    });
+    print_json(detail);
+}
+
 fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
+    #[cfg(test)]
+    CSV_SYNC_COUNT.with(|count| count.set(count.get() + 1));
     if let Ok(csv_path) = active_csv_path(conn, &paths.jobs_csv_path) {
         if let Err(e) = export_jobs_csv(conn, &csv_path, None) {
             log::warn!("CSV export after CLI mutation failed: {e}");
@@ -350,7 +406,7 @@ pub fn handle_score_import(
         Ok(())
     } else {
         Err(AppError::coded(
-            "score_import_failed",
+            super::SCORE_IMPORT_FAILED_CODE,
             "summary",
             format!(
                 "score import completed with {} failed write(s)",
@@ -655,43 +711,878 @@ pub async fn handle_add(
     Ok(())
 }
 
-pub fn handle_update(
+/// Apply a JSONL file. The file (or stdin when `--file -`) is read before
+/// SQLite is opened, so a missing file does not create or migrate a database.
+///
+/// `jt apply` is always a batch, including a one-line file. It never calls
+/// `delete_jobs`.
+pub fn handle_apply(paths: &DataPaths, args: ApplyArgs, json: bool, quiet: bool) -> AppResult<()> {
+    let text = read_apply_text(&args.file)?;
+    let conn = super::open_cli_connection_for_command(paths, json, quiet)?;
+    apply_text(&conn, paths, &text, &args, json, quiet)
+}
+
+/// Run already-loaded JSONL against an open connection. `handle_apply` reads
+/// the file, opens SQLite, then calls this.
+pub(crate) fn apply_text(
+    conn: &Connection,
+    paths: &DataPaths,
+    text: &str,
+    args: &ApplyArgs,
+    json: bool,
+    quiet: bool,
+) -> AppResult<()> {
+    let prepared = prepare_apply_rows(conn, text)?;
+    run_batch(
+        conn,
+        paths,
+        BatchFlags::from_apply(args),
+        prepared,
+        json,
+        quiet,
+    )
+}
+
+fn read_apply_text(file: &Path) -> AppResult<String> {
+    if file.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|err| AppError::from(format!("Failed to read JSONL from stdin: {err}")))?;
+        return Ok(buf);
+    }
+    std::fs::read_to_string(file).map_err(|err| {
+        AppError::from(format!(
+            "Failed to read JSONL file {}: {err}",
+            file.display()
+        ))
+    })
+}
+
+/// Consistent snapshot of the open database into `<data_dir>/backups/` as
+/// `job-tracker-<UTC-timestamp>.db`. Colons in the timestamp are dashes so
+/// the name is safe on every filesystem.
+///
+/// Uses SQLite's online backup API. A raw copy of `db` + `-wal` + `-shm`
+/// while this connection (or the GUI) has the file open can miss WAL frames
+/// or restore a stale `-shm` index. The snapshot is one file and does not
+/// need sidecars. A failure deletes the partial file and returns before the
+/// caller opens a transaction.
+pub(crate) fn backup_db_once(conn: &Connection, paths: &DataPaths) -> AppResult<PathBuf> {
+    let dir = paths.data_dir.join("backups");
+    std::fs::create_dir_all(&dir).map_err(|err| {
+        AppError::from(format!(
+            "Failed to create backup directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
+    let dest = unique_backup_path(&dir, &stamp)?;
+    if let Err(err) = copy_consistent_snapshot(conn, &dest) {
+        remove_partial_backup(&dest);
+        return Err(err);
+    }
+    Ok(dest)
+}
+
+fn unique_backup_path(dir: &Path, stamp: &str) -> AppResult<PathBuf> {
+    let first = dir.join(format!("job-tracker-{stamp}.db"));
+    if !first.exists() {
+        return Ok(first);
+    }
+    for n in 2..10_000 {
+        let candidate = dir.join(format!("job-tracker-{stamp}-{n}.db"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(AppError::from(
+        "Failed to choose a unique pre-write backup path",
+    ))
+}
+
+/// Page through the source so a busy reader (the GUI) can proceed. Gives up
+/// after 30s rather than blocking the batch forever.
+fn copy_consistent_snapshot(conn: &Connection, dest: &Path) -> AppResult<()> {
+    let mut dst = Connection::open(dest).map_err(|err| {
+        AppError::from(format!("Failed to create backup {}: {err}", dest.display()))
+    })?;
+    let backup = rusqlite::backup::Backup::new(conn, &mut dst).map_err(|err| {
+        AppError::from(format!(
+            "Failed to start backup to {}: {err}",
+            dest.display()
+        ))
+    })?;
+    let started = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(30);
+    loop {
+        if started.elapsed() > limit {
+            return Err(AppError::from(format!(
+                "Failed to backup {}: database stayed busy",
+                dest.display()
+            )));
+        }
+        match backup
+            .step(100)
+            .map_err(|err| AppError::from(format!("Failed to backup {}: {err}", dest.display())))?
+        {
+            rusqlite::backup::StepResult::Done => return Ok(()),
+            rusqlite::backup::StepResult::More => {}
+            rusqlite::backup::StepResult::Busy | rusqlite::backup::StepResult::Locked => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                return Err(AppError::from(format!(
+                    "Failed to backup {}: unexpected backup step",
+                    dest.display()
+                )))
+            }
+        }
+    }
+}
+
+fn remove_partial_backup(dest: &Path) {
+    let _ = std::fs::remove_file(dest);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut name = dest.as_os_str().to_os_string();
+        name.push(suffix);
+        let _ = std::fs::remove_file(PathBuf::from(name));
+    }
+}
+
+/// One pre-write snapshot for a batch that is about to write.
+///
+/// `--no-backup` skips it. Callers invoke this once, immediately before
+/// `BEGIN IMMEDIATE`, and not on `--dry-run`, a one-target update, or a batch
+/// rejected before any write. Failure returns before `BEGIN IMMEDIATE`.
+fn pre_write_backup(
+    conn: &Connection,
+    paths: &DataPaths,
+    no_backup: bool,
+) -> AppResult<Option<String>> {
+    if no_backup {
+        return Ok(None);
+    }
+    Ok(Some(backup_db_once(conn, paths)?.display().to_string()))
+}
+
+struct BatchFlags {
+    dry_run: bool,
+    continue_on_error: bool,
+    no_backup: bool,
+}
+
+impl BatchFlags {
+    fn from_update(args: &UpdateArgs) -> Self {
+        Self {
+            dry_run: args.dry_run,
+            continue_on_error: args.continue_on_error,
+            no_backup: args.no_backup,
+        }
+    }
+
+    fn from_apply(args: &ApplyArgs) -> Self {
+        Self {
+            dry_run: args.dry_run,
+            continue_on_error: args.continue_on_error,
+            no_backup: args.no_backup,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchSummary {
+    dry_run: bool,
+    /// Set only when this batch copied the database before `BEGIN IMMEDIATE`.
+    /// Null on `--dry-run`, `--no-backup`, and a batch rejected before writes.
+    backup_path: Option<String>,
+    applied: usize,
+    failed: usize,
+    results: Vec<BatchRowResult>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BatchRowResult {
+    ok: bool,
+    target: String,
+    id: Option<String>,
+    status: Option<String>,
+    title: Option<String>,
+    company_name: Option<String>,
+    error: Option<String>,
+}
+
+enum Prepared {
+    Ready(PreparedWrite),
+    Failed { target: String, error: String },
+}
+
+struct PreparedWrite {
+    target: String,
+    job_id: String,
+    action: MappedUpdate,
+    title: String,
+    company_name: String,
+    planned_status: String,
+}
+
+enum BatchWrite {
+    /// Outer transaction is still open and should be committed.
+    ReadyToCommit {
+        results: Vec<BatchRowResult>,
+        applied: usize,
+        primary_error: Option<String>,
+    },
+    /// Outer transaction was rolled back. Do not commit or refresh the CSV.
+    Aborted {
+        results: Vec<BatchRowResult>,
+        primary_error: Option<String>,
+    },
+}
+
+/// Multi-target `jt update`. Same flags for every target, one transaction,
+/// one CSV refresh. Never calls `delete_jobs`.
+pub(crate) fn handle_batch_update(
     conn: &Connection,
     paths: &DataPaths,
     args: UpdateArgs,
     json: bool,
     quiet: bool,
 ) -> AppResult<()> {
-    let job_id = resolve_target_job_id(conn, &args.target)?;
+    let prepared = prepare_update_rows(conn, &args)?;
+    run_batch(
+        conn,
+        paths,
+        BatchFlags::from_update(&args),
+        prepared,
+        json,
+        quiet,
+    )
+}
 
+fn prepare_update_rows(conn: &Connection, args: &UpdateArgs) -> AppResult<Vec<Prepared>> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut prepared = Vec::with_capacity(args.targets.len());
+    for target in &args.targets {
+        match resolve_target_job_id(conn, target) {
+            Err(err) => prepared.push(Prepared::Failed {
+                target: target.clone(),
+                error: err.to_string(),
+            }),
+            Ok(job_id) => {
+                if let Some(first) = seen.insert(job_id.clone(), target.clone()) {
+                    return Err(duplicate_job_error(&job_id, &first, target));
+                }
+                prepared.push(match prepare_update_write(conn, target, &job_id, args) {
+                    Ok(write) => Prepared::Ready(write),
+                    Err(err) => Prepared::Failed {
+                        target: target.clone(),
+                        error: err.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+fn prepare_apply_rows(conn: &Connection, text: &str) -> AppResult<Vec<Prepared>> {
+    let mut seen: HashMap<String, String> = HashMap::new();
+    let mut prepared = Vec::new();
+    for line in parse_apply_jsonl(text) {
+        let row = match line.result {
+            Ok(row) => row,
+            Err(err) => {
+                prepared.push(Prepared::Failed {
+                    target: format!("line {}", line.line_number),
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+        let target = apply_target_label(&row, line.line_number);
+        match resolve_apply_identity(conn, &row) {
+            Err(err) => prepared.push(Prepared::Failed {
+                target,
+                error: err.to_string(),
+            }),
+            Ok(job_id) => {
+                if let Some(first) = seen.insert(job_id.clone(), target.clone()) {
+                    return Err(duplicate_job_error(&job_id, &first, &target));
+                }
+                prepared.push(match prepare_apply_write(conn, &target, &job_id, &row) {
+                    Ok(write) => Prepared::Ready(write),
+                    Err(err) => Prepared::Failed {
+                        target,
+                        error: err.to_string(),
+                    },
+                });
+            }
+        }
+    }
+    Ok(prepared)
+}
+
+fn duplicate_job_error(job_id: &str, first: &str, second: &str) -> AppError {
+    AppError::from(format!(
+        "duplicate job '{job_id}' is targeted more than once ({first} and {second})"
+    ))
+}
+
+fn apply_target_label(row: &ApplyRow, line_number: usize) -> String {
+    row.id
+        .clone()
+        .or_else(|| row.url.clone())
+        .or_else(|| row.target.clone())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("line {line_number}"))
+}
+
+/// Resolve every identity key. `id` and `url` that land on the same job are
+/// one target. Two different jobs are a row error, not a parse error.
+fn resolve_apply_identity(conn: &Connection, row: &ApplyRow) -> AppResult<String> {
+    let identity = apply_row_target(row)?;
+    let keys = identity.keys_to_resolve();
+    if keys.is_empty() {
+        return Err(AppError::from("Row must include id, url, or target"));
+    }
+    let mut job_id: Option<String> = None;
+    for key in keys {
+        let resolved = resolve_target_job_id(conn, key)?;
+        if let Some(existing) = &job_id {
+            if existing != &resolved {
+                return Err(AppError::from(format!(
+                    "id and url resolve to different jobs ({existing} and {resolved})"
+                )));
+            }
+        } else {
+            job_id = Some(resolved);
+        }
+    }
+    job_id.ok_or_else(|| AppError::from("Row must include id, url, or target"))
+}
+
+fn prepare_update_write(
+    conn: &Connection,
+    target: &str,
+    job_id: &str,
+    args: &UpdateArgs,
+) -> AppResult<PreparedWrite> {
+    let job = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+    let company = company_name(conn, &job.company_id)?;
+    let action = update_input_from_args(args, Some(&job))?;
+    Ok(prepared_write(target, job_id, &job, company, action))
+}
+
+fn prepare_apply_write(
+    conn: &Connection,
+    target: &str,
+    job_id: &str,
+    row: &ApplyRow,
+) -> AppResult<PreparedWrite> {
+    let job = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+    let company = company_name(conn, &job.company_id)?;
+    // `row.url` is an identity key. `input_from_apply_row` does not copy it
+    // into `UpdateJobInput.url`.
+    let action = input_from_apply_row(row, job.notes.as_deref())?;
+    Ok(prepared_write(target, job_id, &job, company, action))
+}
+
+fn prepared_write(
+    target: &str,
+    job_id: &str,
+    job: &Job,
+    company: String,
+    action: MappedUpdate,
+) -> PreparedWrite {
+    let planned_status = planned_status(job, &action);
+    let title = planned_title(job, &action);
+    let company_name = planned_company(&action, company);
+    PreparedWrite {
+        target: target.to_string(),
+        job_id: job_id.to_string(),
+        action,
+        title,
+        company_name,
+        planned_status,
+    }
+}
+
+fn company_name(conn: &Connection, company_id: &str) -> AppResult<String> {
+    conn.query_row(
+        "SELECT name FROM companies WHERE id = ?1",
+        params![company_id],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(map_sqlite)?
+    .ok_or_else(|| AppError::from("Company not found"))
+}
+
+fn planned_status(existing: &Job, action: &MappedUpdate) -> String {
+    match action {
+        MappedUpdate::Archive => "archived".to_string(),
+        MappedUpdate::Unarchive => {
+            if existing.applied_at.is_some() {
+                "applied".to_string()
+            } else {
+                "wishlist".to_string()
+            }
+        }
+        MappedUpdate::Fields(input) => input
+            .status
+            .clone()
+            .unwrap_or_else(|| existing.status.clone()),
+    }
+}
+
+fn planned_title(existing: &Job, action: &MappedUpdate) -> String {
+    match action {
+        MappedUpdate::Fields(input) => input
+            .title
+            .clone()
+            .unwrap_or_else(|| existing.title.clone()),
+        _ => existing.title.clone(),
+    }
+}
+
+fn planned_company(action: &MappedUpdate, current: String) -> String {
+    match action {
+        MappedUpdate::Fields(input) => input.company_name.clone().unwrap_or(current),
+        _ => current,
+    }
+}
+
+/// `archive_job` / `unarchive_job` / `update_job` only. `delete_jobs` is not
+/// reachable from this match. `status=closed` and archive keep the job.
+fn apply_mapped(conn: &Connection, job_id: &str, action: MappedUpdate) -> AppResult<JobDetail> {
+    match action {
+        MappedUpdate::Archive => archive_job(conn, job_id),
+        MappedUpdate::Unarchive => unarchive_job(conn, job_id, None),
+        MappedUpdate::Fields(input) => update_job(conn, job_id, input),
+    }
+}
+
+fn apply_in_savepoint(
+    conn: &Connection,
+    job_id: &str,
+    action: MappedUpdate,
+) -> AppResult<JobDetail> {
+    conn.execute_batch("SAVEPOINT batch_row")
+        .map_err(map_sqlite)?;
+    match apply_mapped(conn, job_id, action) {
+        Ok(detail) => match conn.execute_batch("RELEASE batch_row") {
+            Ok(()) => Ok(detail),
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK TO batch_row; RELEASE batch_row");
+                Err(map_sqlite(err))
+            }
+        },
+        Err(err) => {
+            if let Err(rollback_err) =
+                conn.execute_batch("ROLLBACK TO batch_row; RELEASE batch_row")
+            {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(map_sqlite(rollback_err));
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_batch(
+    conn: &Connection,
+    paths: &DataPaths,
+    flags: BatchFlags,
+    prepared: Vec<Prepared>,
+    json: bool,
+    quiet: bool,
+) -> AppResult<()> {
+    #[cfg(test)]
+    LAST_BATCH_SUMMARY.with(|slot| *slot.borrow_mut() = None);
+    let any_ready = prepared.iter().any(|row| matches!(row, Prepared::Ready(_)));
+    let any_failed = prepared
+        .iter()
+        .any(|row| matches!(row, Prepared::Failed { .. }));
+    // Resolve failures and dry-run never open a transaction, so they cannot
+    // write a row or refresh the CSV. Duplicate ids are rejected earlier.
+    if flags.dry_run || !any_ready || (!flags.continue_on_error && any_failed) {
+        return finish_without_writes(flags.dry_run, prepared, json, quiet);
+    }
+
+    // One snapshot for the whole batch, before BEGIN. Not once per row.
+    let backup_path = pre_write_backup(conn, paths, flags.no_backup)?;
+    conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
+    let outcome = if flags.continue_on_error {
+        apply_continuing(conn, prepared)
+    } else {
+        apply_all_or_nothing(conn, prepared)
+    };
+    match outcome {
+        BatchWrite::Aborted {
+            results,
+            primary_error,
+        } => {
+            if !conn.is_autocommit() {
+                let _ = conn.execute_batch("ROLLBACK");
+            }
+            emit_batch(
+                BatchSummary {
+                    dry_run: false,
+                    backup_path,
+                    applied: 0,
+                    failed: 0,
+                    results,
+                },
+                primary_error,
+                json,
+                quiet,
+            )
+        }
+        BatchWrite::ReadyToCommit {
+            results,
+            applied,
+            primary_error,
+        } => {
+            if let Err(err) = conn.execute_batch("COMMIT") {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(map_sqlite(err));
+            }
+            // One CSV refresh after commit, and only when a row was written.
+            // Not inside the row loop, not after a full rollback, not on dry-run.
+            if applied > 0 {
+                sync_csv_after_mutation(conn, paths);
+            }
+            emit_batch(
+                BatchSummary {
+                    dry_run: false,
+                    backup_path,
+                    applied,
+                    failed: 0,
+                    results,
+                },
+                primary_error,
+                json,
+                quiet,
+            )
+        }
+    }
+}
+
+fn finish_without_writes(
+    dry_run: bool,
+    prepared: Vec<Prepared>,
+    json: bool,
+    quiet: bool,
+) -> AppResult<()> {
+    let mut primary_error = None;
+    let results = prepared
+        .into_iter()
+        .map(|row| match row {
+            Prepared::Failed { target, error } => {
+                note_primary(&mut primary_error, &error);
+                row_failed(target, None, error)
+            }
+            Prepared::Ready(write) if dry_run => row_planned(write),
+            Prepared::Ready(write) => row_not_applied(
+                write,
+                "not applied; the batch was rejected before writing".to_string(),
+            ),
+        })
+        .collect();
+    emit_batch(
+        BatchSummary {
+            dry_run,
+            backup_path: None,
+            applied: 0,
+            failed: 0,
+            results,
+        },
+        primary_error,
+        json,
+        quiet,
+    )
+}
+
+fn apply_all_or_nothing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
+    let mut results = Vec::new();
+    let mut applied = 0usize;
+    let mut iter = prepared.into_iter();
+    while let Some(row) = iter.next() {
+        let write = match row {
+            Prepared::Ready(write) => write,
+            Prepared::Failed { target, error } => {
+                // The caller rejects a failed row before BEGIN. If one still
+                // arrives, roll back and keep its error in the summary.
+                let _ = conn.execute_batch("ROLLBACK");
+                return abort_batch(
+                    iter,
+                    results,
+                    Some(row_failed(target, None, error.clone())),
+                    error,
+                );
+            }
+        };
+        let target = write.target.clone();
+        let id = write.job_id.clone();
+        match apply_mapped(conn, &id, write.action) {
+            Ok(detail) => {
+                applied += 1;
+                results.push(row_ok(target, &detail));
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                let message = err.to_string();
+                return abort_batch(
+                    iter,
+                    results,
+                    Some(row_failed(target, Some(id), message.clone())),
+                    message,
+                );
+            }
+        }
+    }
+    BatchWrite::ReadyToCommit {
+        results,
+        applied,
+        primary_error: None,
+    }
+}
+
+fn apply_continuing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
+    let mut results = Vec::new();
+    let mut applied = 0usize;
+    let mut primary_error = None;
+    let mut iter = prepared.into_iter();
+    while let Some(row) = iter.next() {
+        match row {
+            Prepared::Failed { target, error } => {
+                note_primary(&mut primary_error, &error);
+                results.push(row_failed(target, None, error));
+            }
+            Prepared::Ready(write) => {
+                let target = write.target.clone();
+                let id = Some(write.job_id.clone());
+                match apply_in_savepoint(conn, &write.job_id, write.action) {
+                    Ok(detail) => {
+                        applied += 1;
+                        results.push(row_ok(target, &detail));
+                    }
+                    Err(err) => {
+                        let message = err.to_string();
+                        note_primary(&mut primary_error, &message);
+                        results.push(row_failed(target, id, message.clone()));
+                        // Savepoint rollback failed and the outer transaction
+                        // is gone. Earlier `ok` rows were undone too.
+                        if conn.is_autocommit() {
+                            return abort_batch(iter, results, None, message);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    BatchWrite::ReadyToCommit {
+        results,
+        applied,
+        primary_error,
+    }
+}
+
+/// Roll back is already done. Earlier successes are no longer applied, and
+/// rows not yet attempted are reported as not applied.
+fn abort_batch(
+    rest: impl Iterator<Item = Prepared>,
+    mut results: Vec<BatchRowResult>,
+    failed: Option<BatchRowResult>,
+    message: String,
+) -> BatchWrite {
+    mark_rolled_back(&mut results, &message);
+    if let Some(row) = failed {
+        results.push(row);
+    }
+    for row in rest {
+        results.push(match row {
+            Prepared::Ready(write) => {
+                row_not_applied(write, "not applied; the batch was rolled back".to_string())
+            }
+            Prepared::Failed { target, error } => row_failed(target, None, error),
+        });
+    }
+    BatchWrite::Aborted {
+        results,
+        primary_error: Some(message),
+    }
+}
+
+fn mark_rolled_back(results: &mut [BatchRowResult], message: &str) {
+    let error = format!("rolled back because a later row failed: {message}");
+    for row in results.iter_mut().filter(|row| row.ok) {
+        row.ok = false;
+        row.status = None;
+        row.title = None;
+        row.company_name = None;
+        row.error = Some(error.clone());
+    }
+}
+
+fn note_primary(primary: &mut Option<String>, error: &str) {
+    if primary.is_none() {
+        *primary = Some(error.to_string());
+    }
+}
+
+fn row_ok(target: String, detail: &JobDetail) -> BatchRowResult {
+    BatchRowResult {
+        ok: true,
+        target,
+        id: Some(detail.job.id.clone()),
+        status: Some(detail.job.status.clone()),
+        title: Some(detail.job.title.clone()),
+        company_name: Some(detail.company.name.clone()),
+        error: None,
+    }
+}
+
+fn row_planned(write: PreparedWrite) -> BatchRowResult {
+    BatchRowResult {
+        ok: true,
+        target: write.target,
+        id: Some(write.job_id),
+        status: Some(write.planned_status),
+        title: Some(write.title),
+        company_name: Some(write.company_name),
+        error: None,
+    }
+}
+
+fn row_failed(target: String, id: Option<String>, error: String) -> BatchRowResult {
+    BatchRowResult {
+        ok: false,
+        target,
+        id,
+        status: None,
+        title: None,
+        company_name: None,
+        error: Some(error),
+    }
+}
+
+fn row_not_applied(write: PreparedWrite, error: String) -> BatchRowResult {
+    BatchRowResult {
+        ok: false,
+        target: write.target,
+        id: Some(write.job_id),
+        status: None,
+        title: Some(write.title),
+        company_name: Some(write.company_name),
+        error: Some(error),
+    }
+}
+
+fn emit_batch(
+    mut summary: BatchSummary,
+    primary_error: Option<String>,
+    json: bool,
+    quiet: bool,
+) -> AppResult<()> {
+    summary.failed = summary.results.iter().filter(|row| !row.ok).count();
+    remember_batch_summary(&summary);
+    if json {
+        print_json(&summary);
+    } else if !quiet {
+        for row in &summary.results {
+            if row.ok {
+                println!(
+                    "✓ {}{}",
+                    row.target,
+                    row.status
+                        .as_deref()
+                        .map(|status| format!(" → {status}"))
+                        .unwrap_or_default()
+                );
+            } else {
+                println!(
+                    "✗ {} — {}",
+                    row.target,
+                    row.error.as_deref().unwrap_or("failed")
+                );
+            }
+        }
+        if summary.dry_run {
+            println!(
+                "dry-run: {} ok, {} failed",
+                summary.results.len().saturating_sub(summary.failed),
+                summary.failed
+            );
+        } else {
+            println!("applied {}, failed {}", summary.applied, summary.failed);
+        }
+    }
+    if summary.failed == 0 {
+        Ok(())
+    } else {
+        // The summary is already the JSON payload. This code tells `main` not
+        // to print a second error object. Display stays `code:category`; the
+        // row message is `code_parts().message`.
+        Err(AppError::coded(
+            super::BATCH_UPDATE_FAILED_CODE,
+            "summary",
+            primary_error.unwrap_or_else(|| format!("{} batch row(s) failed", summary.failed)),
+        ))
+    }
+}
+
+fn remember_batch_summary(summary: &BatchSummary) {
+    #[cfg(test)]
+    LAST_BATCH_SUMMARY.with(|slot| {
+        *slot.borrow_mut() = serde_json::to_string(summary).ok();
+    });
+    #[cfg(not(test))]
+    {
+        let _ = summary;
+    }
+}
+
+fn prefers_archive_short_circuit(args: &UpdateArgs) -> bool {
+    args.archive || args.unarchive
+}
+
+/// Map `jt update` flags for one job.
+///
+/// Shared by Single_Update and the later batch path so the two cannot drift.
+/// Batch code should call this once per resolved job, then `archive_job`,
+/// `unarchive_job`, or `update_job`. This function does not write, print,
+/// refresh the CSV, or take a backup.
+///
+/// - `--archive` wins over `--unarchive` and over every other flag. `existing`
+///   may be `None` for either short-circuit; notes are not read.
+/// - `applied_at` of exactly `today` or `now` becomes the local `YYYY-MM-DD`.
+///   A blank value leaves the stored date unchanged (`None`).
+/// - `--notes` replaces. Otherwise `--append-note` concatenates onto
+///   `existing.notes` with a newline, or becomes the whole note when the
+///   stored notes are empty or missing.
+/// - `is_favorite` is `Some(true)` or `Some(false)` only when `--favorite` or
+///   `--unfavorite` is set. Status, scores, notes, and the stored favorite
+///   flag never imply a favorite.
+/// - A clear flag is `Some(None)`. An omitted flag stays `None` (unchanged).
+///   Clear wins if a set flag is also present.
+pub fn update_input_from_args(
+    args: &UpdateArgs,
+    existing: Option<&Job>,
+) -> AppResult<MappedUpdate> {
     if args.archive {
-        let detail = archive_job(conn, &job_id)?;
-        sync_csv_after_mutation(conn, paths);
-        if json {
-            print_json(&detail);
-        } else if !quiet {
-            println!("✓ Archived job: {}", detail.job.title);
-        }
-        return Ok(());
+        return Ok(MappedUpdate::Archive);
     }
-
     if args.unarchive {
-        let detail = unarchive_job(conn, &job_id, None)?;
-        sync_csv_after_mutation(conn, paths);
-        if json {
-            print_json(&detail);
-        } else if !quiet {
-            println!("✓ Unarchived job: {}", detail.job.title);
-        }
-        return Ok(());
+        return Ok(MappedUpdate::Unarchive);
     }
 
-    let applied_date = match args.applied_at.as_deref() {
-        Some("today") | Some("now") => {
-            Some(Some(chrono::Local::now().format("%Y-%m-%d").to_string()))
-        }
-        Some(d) if !d.trim().is_empty() => Some(Some(d.trim().to_string())),
-        _ => None,
+    let applied_at = match args.applied_at.as_deref() {
+        Some(raw) => applied_at_from_cli_token(raw),
+        None => None,
     };
 
     if let Some(st) = &args.status {
@@ -702,18 +1593,12 @@ pub fn handle_update(
         }
     }
 
-    let existing = get_job_by_id(conn, &job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+    let existing = existing.ok_or_else(|| AppError::from("Job not found"))?;
 
-    let notes = if let Some(n) = args.notes {
-        Some(Some(n))
-    } else if let Some(app) = args.append_note {
-        let existing_notes = existing.notes.unwrap_or_default();
-        let combined = if existing_notes.trim().is_empty() {
-            app
-        } else {
-            format!("{}\n{}", existing_notes, app)
-        };
-        Some(Some(combined))
+    let notes = if let Some(n) = &args.notes {
+        Some(Some(n.clone()))
+    } else if let Some(app) = &args.append_note {
+        Some(Some(append_note_text(existing.notes.as_deref(), app)))
     } else {
         None
     };
@@ -721,16 +1606,16 @@ pub fn handle_update(
     let description = if args.clear_description {
         Some(None)
     } else {
-        args.description.map(Some)
+        args.description.clone().map(Some)
     };
 
-    let location = args.location.map(Some);
+    let location = args.location.clone().map(Some);
 
-    let input = UpdateJobInput {
-        title: args.title,
-        company_name: args.company,
-        status: args.status,
-        applied_at: applied_date,
+    Ok(MappedUpdate::Fields(UpdateJobInput {
+        title: args.title.clone(),
+        company_name: args.company.clone(),
+        status: args.status.clone(),
+        applied_at,
         notes,
         description,
         location,
@@ -766,62 +1651,116 @@ pub fn handle_update(
         company_stability_rationale: if args.clear_company_stability_rationale {
             Some(None)
         } else {
-            args.company_stability_rationale.map(Some)
+            args.company_stability_rationale.clone().map(Some)
         },
         employment_stability_rationale: if args.clear_employment_stability_rationale {
             Some(None)
         } else {
-            args.employment_stability_rationale.map(Some)
+            args.employment_stability_rationale.clone().map(Some)
         },
         salary_min: None,
         salary_max: None,
         ..UpdateJobInput::default()
+    }))
+}
+
+pub fn handle_update(
+    conn: &Connection,
+    paths: &DataPaths,
+    args: UpdateArgs,
+    json: bool,
+    quiet: bool,
+) -> AppResult<()> {
+    if args.targets.len() > 1 {
+        return handle_batch_update(conn, paths, args, json, quiet);
+    }
+    if args.dry_run || args.continue_on_error || args.no_backup {
+        return Err(AppError::from(
+            "--dry-run, --continue-on-error, and --no-backup apply only to a batch update (two or more targets) or to `jt apply`. A one-target update does not take a backup.",
+        ));
+    }
+    #[cfg(test)]
+    LAST_SINGLE_UPDATE_JSON.with(|slot| *slot.borrow_mut() = None);
+    let target = args.targets.first().ok_or_else(|| {
+        AppError::from("At least one job id is required.\n  jt update <id> [<id>...]")
+    })?;
+    let job_id = resolve_target_job_id(conn, target)?;
+
+    // Archive / unarchive do not need the notes row. `archive_job` and
+    // `unarchive_job` load the job themselves, same as before this extraction.
+    let existing = if prefers_archive_short_circuit(&args) {
+        None
+    } else {
+        Some(get_job_by_id(conn, &job_id)?.ok_or_else(|| AppError::from("Job not found"))?)
     };
 
-    let updated = update_job(conn, &job_id, input)?;
-    sync_csv_after_mutation(conn, paths);
-
-    if json {
-        print_json(&updated);
-    } else if !quiet {
-        println!("✓ Updated job: {}", updated.job.title);
-        println!("  Status:   {}", updated.job.status);
-        println!(
-            "  Favorite: {}",
-            if updated.job.is_favorite {
-                "Yes ★"
-            } else {
-                "No"
+    match update_input_from_args(&args, existing.as_ref())? {
+        MappedUpdate::Archive => {
+            let detail = archive_job(conn, &job_id)?;
+            sync_csv_after_mutation(conn, paths);
+            if json {
+                emit_single_update_json(&detail);
+            } else if !quiet {
+                println!("✓ Archived job: {}", detail.job.title);
             }
-        );
-        println!(
-            "  Appeal:   {}",
-            match updated.job.appeal {
-                Some(score) => format!("{score} (1-5, 5 = most appealing)"),
-                None => "— (1-5, 5 = most appealing)".to_string(),
+            return Ok(());
+        }
+        MappedUpdate::Unarchive => {
+            let detail = unarchive_job(conn, &job_id, None)?;
+            sync_csv_after_mutation(conn, paths);
+            if json {
+                emit_single_update_json(&detail);
+            } else if !quiet {
+                println!("✓ Unarchived job: {}", detail.job.title);
             }
-        );
-        println!(
-            "  Ease:     {}",
-            match updated.job.application_ease {
-                Some(score) => format!("{score} (1-5, 5 = easiest to apply)"),
-                None => "— (1-5, 5 = easiest to apply)".to_string(),
+            return Ok(());
+        }
+        MappedUpdate::Fields(input) => {
+            let updated = update_job(conn, &job_id, input)?;
+            sync_csv_after_mutation(conn, paths);
+            if json {
+                emit_single_update_json(&updated);
+            } else if !quiet {
+                println!("✓ Updated job: {}", updated.job.title);
+                println!("  Status:   {}", updated.job.status);
+                println!(
+                    "  Favorite: {}",
+                    if updated.job.is_favorite {
+                        "Yes ★"
+                    } else {
+                        "No"
+                    }
+                );
+                println!(
+                    "  Appeal:   {}",
+                    match updated.job.appeal {
+                        Some(score) => format!("{score} (1-5, 5 = most appealing)"),
+                        None => "— (1-5, 5 = most appealing)".to_string(),
+                    }
+                );
+                println!(
+                    "  Ease:     {}",
+                    match updated.job.application_ease {
+                        Some(score) => format!("{score} (1-5, 5 = easiest to apply)"),
+                        None => "— (1-5, 5 = easiest to apply)".to_string(),
+                    }
+                );
+                println!(
+                    "  Company stability: {}",
+                    match updated.job.company_stability {
+                        Some(score) => format!("{score} (1-5, 5 = most stable)"),
+                        None => "— (1-5, 5 = most stable)".to_string(),
+                    }
+                );
+                println!(
+                    "  Employment stability: {}",
+                    match updated.job.employment_stability {
+                        Some(score) => format!("{score} (1-5, 5 = most secure)"),
+                        None => "— (1-5, 5 = most secure)".to_string(),
+                    }
+                );
             }
-        );
-        println!(
-            "  Company stability: {}",
-            match updated.job.company_stability {
-                Some(score) => format!("{score} (1-5, 5 = most stable)"),
-                None => "— (1-5, 5 = most stable)".to_string(),
-            }
-        );
-        println!(
-            "  Employment stability: {}",
-            match updated.job.employment_stability {
-                Some(score) => format!("{score} (1-5, 5 = most secure)"),
-                None => "— (1-5, 5 = most secure)".to_string(),
-            }
-        );
+        }
     }
     Ok(())
 }
@@ -1427,6 +2366,220 @@ mod tests {
         migrate(&conn).unwrap();
         let paths = DataPaths::from_data_dir(std::path::PathBuf::from("/nonexistent/jt-test"));
         (conn, paths)
+    }
+
+    fn bare_update_args() -> UpdateArgs {
+        UpdateArgs {
+            targets: vec!["job".to_string()],
+            status: None,
+            applied_at: None,
+            notes: None,
+            append_note: None,
+            description: None,
+            clear_description: false,
+            title: None,
+            company: None,
+            location: None,
+            favorite: false,
+            unfavorite: false,
+            archive: false,
+            unarchive: false,
+            appeal: None,
+            clear_appeal: false,
+            application_ease: None,
+            clear_application_ease: false,
+            company_stability: None,
+            clear_company_stability: false,
+            employment_stability: None,
+            clear_employment_stability: false,
+            company_stability_rationale: None,
+            clear_company_stability_rationale: false,
+            employment_stability_rationale: None,
+            clear_employment_stability_rationale: false,
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
+        }
+    }
+
+    fn job_with_notes(notes: Option<&str>, is_favorite: bool) -> Job {
+        Job {
+            id: "job".to_string(),
+            company_id: "co".to_string(),
+            title: "Role".to_string(),
+            url: "https://example.com/jobs/1".to_string(),
+            canonical_url: "https://example.com/jobs/1".to_string(),
+            source_external_id: None,
+            status: "wishlist".to_string(),
+            applied_at: None,
+            posting_state: "active".to_string(),
+            last_checked_at: None,
+            last_check_result: None,
+            source: "manual".to_string(),
+            notes: notes.map(str::to_string),
+            description: Some("keep".to_string()),
+            location: None,
+            is_new_from_watch: false,
+            watch_disposition: None,
+            missing_from_sync_count: 0,
+            is_favorite,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            appeal: Some(1),
+            application_ease: Some(2),
+            company_stability: Some(3),
+            employment_stability: Some(4),
+            salary_min: Some(100),
+            salary_max: Some(200),
+        }
+    }
+
+    fn fields_of(mapped: MappedUpdate) -> UpdateJobInput {
+        match mapped {
+            MappedUpdate::Fields(input) => input,
+            MappedUpdate::Archive | MappedUpdate::Unarchive => {
+                panic!("expected field update, got an archive short-circuit")
+            }
+        }
+    }
+
+    #[test]
+    fn update_input_from_args_maps_flags_and_does_not_infer_favorite() {
+        let existing = job_with_notes(Some("Existing note"), true);
+
+        let mut append = bare_update_args();
+        append.status = Some("applied".to_string());
+        append.applied_at = Some("today".to_string());
+        append.append_note = Some("Passed screen".to_string());
+        append.appeal = Some(4);
+        append.location = Some("Remote".to_string());
+        let input = fields_of(update_input_from_args(&append, Some(&existing)).unwrap());
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert_eq!(input.status.as_deref(), Some("applied"));
+        assert_eq!(input.applied_at, Some(Some(today)));
+        assert_eq!(
+            input.notes,
+            Some(Some("Existing note\nPassed screen".to_string()))
+        );
+        assert_eq!(input.appeal, Some(Some(4)));
+        assert_eq!(input.location, Some(Some("Remote".to_string())));
+        assert_eq!(input.is_favorite, None);
+        assert_eq!(input.application_ease, None);
+        assert_eq!(input.company_stability, None);
+        assert_eq!(input.salary_min, None);
+        assert_eq!(input.description, None);
+        assert_eq!(input.url, None);
+
+        let mut now_date = bare_update_args();
+        now_date.applied_at = Some("now".to_string());
+        let now_input = fields_of(update_input_from_args(&now_date, Some(&existing)).unwrap());
+        assert_eq!(
+            now_input.applied_at.unwrap().unwrap(),
+            chrono::Local::now().format("%Y-%m-%d").to_string()
+        );
+
+        let mut dated = bare_update_args();
+        dated.applied_at = Some(" 2026-08-23 ".to_string());
+        let dated_input = fields_of(update_input_from_args(&dated, Some(&existing)).unwrap());
+        assert_eq!(dated_input.applied_at, Some(Some("2026-08-23".to_string())));
+
+        let mut blank_date = bare_update_args();
+        blank_date.applied_at = Some("   ".to_string());
+        let blank_input = fields_of(update_input_from_args(&blank_date, Some(&existing)).unwrap());
+        assert_eq!(blank_input.applied_at, None);
+
+        let mut replaced = bare_update_args();
+        replaced.notes = Some("Replaced".to_string());
+        replaced.append_note = Some("ignored".to_string());
+        let replaced_input = fields_of(update_input_from_args(&replaced, Some(&existing)).unwrap());
+        assert_eq!(replaced_input.notes, Some(Some("Replaced".to_string())));
+
+        let empty_notes = job_with_notes(Some("  "), false);
+        let mut onto_blank = bare_update_args();
+        onto_blank.append_note = Some("Only note".to_string());
+        let blank_notes =
+            fields_of(update_input_from_args(&onto_blank, Some(&empty_notes)).unwrap());
+        assert_eq!(blank_notes.notes, Some(Some("Only note".to_string())));
+
+        let mut favorite = bare_update_args();
+        favorite.favorite = true;
+        let fav = fields_of(update_input_from_args(&favorite, Some(&existing)).unwrap());
+        assert_eq!(fav.is_favorite, Some(true));
+
+        let mut unfavorite = bare_update_args();
+        unfavorite.unfavorite = true;
+        let unfav = fields_of(update_input_from_args(&unfavorite, Some(&existing)).unwrap());
+        assert_eq!(unfav.is_favorite, Some(false));
+
+        let mut cleared = bare_update_args();
+        cleared.clear_appeal = true;
+        cleared.clear_application_ease = true;
+        cleared.clear_company_stability = true;
+        cleared.clear_employment_stability = true;
+        cleared.clear_description = true;
+        cleared.clear_company_stability_rationale = true;
+        cleared.clear_employment_stability_rationale = true;
+        cleared.appeal = Some(5);
+        let cleared_input = fields_of(update_input_from_args(&cleared, Some(&existing)).unwrap());
+        assert_eq!(cleared_input.appeal, Some(None));
+        assert_eq!(cleared_input.application_ease, Some(None));
+        assert_eq!(cleared_input.company_stability, Some(None));
+        assert_eq!(cleared_input.employment_stability, Some(None));
+        assert_eq!(cleared_input.description, Some(None));
+        assert_eq!(cleared_input.company_stability_rationale, Some(None));
+        assert_eq!(cleared_input.employment_stability_rationale, Some(None));
+        assert_eq!(cleared_input.is_favorite, None);
+
+        let mut set_rationale = bare_update_args();
+        set_rationale.company_stability = Some(5);
+        set_rationale.employment_stability = Some(2);
+        set_rationale.company_stability_rationale = Some("cash".to_string());
+        set_rationale.employment_stability_rationale = Some("tenure".to_string());
+        set_rationale.application_ease = Some(1);
+        let scored = fields_of(update_input_from_args(&set_rationale, Some(&existing)).unwrap());
+        assert_eq!(scored.company_stability, Some(Some(5)));
+        assert_eq!(scored.employment_stability, Some(Some(2)));
+        assert_eq!(
+            scored.company_stability_rationale,
+            Some(Some("cash".to_string()))
+        );
+        assert_eq!(
+            scored.employment_stability_rationale,
+            Some(Some("tenure".to_string()))
+        );
+        assert_eq!(scored.application_ease, Some(Some(1)));
+        assert_eq!(scored.company_stability_citations, None);
+        assert_eq!(scored.employment_stability_citations, None);
+
+        let mut bad = bare_update_args();
+        bad.status = Some("nope".to_string());
+        let err = match update_input_from_args(&bad, Some(&existing)) {
+            Err(err) => err,
+            Ok(_) => panic!("invalid status should be rejected"),
+        };
+        assert!(err.to_string().contains("Invalid status 'nope'"));
+
+        let mut archived = bare_update_args();
+        archived.archive = true;
+        archived.unarchive = true;
+        archived.status = Some("nope".to_string());
+        assert!(matches!(
+            update_input_from_args(&archived, None).unwrap(),
+            MappedUpdate::Archive
+        ));
+
+        let mut unarchived = bare_update_args();
+        unarchived.unarchive = true;
+        assert!(matches!(
+            update_input_from_args(&unarchived, None).unwrap(),
+            MappedUpdate::Unarchive
+        ));
+
+        let missing = match update_input_from_args(&bare_update_args(), None) {
+            Err(err) => err,
+            Ok(_) => panic!("field mapping without a job should fail"),
+        };
+        assert!(missing.to_string().contains("Job not found"));
     }
 
     #[test]

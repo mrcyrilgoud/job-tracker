@@ -131,9 +131,22 @@ jt exists --stdin --json"
 
     #[command(
         name = "update",
-        about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite"
+        about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite",
+        long_about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite.\n\n\
+One target keeps today's single-job update (same output, one CSV refresh, no pre-write backup). Repeat the target to apply the same flags to every job in one transaction and one CSV rewrite.\n\n\
+--dry-run, --continue-on-error, and --no-backup apply only when two or more targets are given (or to `jt apply`). Unless --dry-run or --no-backup, a batch copies the full database once before writing (about 117 MB until a separate history-retention change lands).\n\n\
+This command does not delete jobs. Setting status to closed keeps the job. Permanent deletion is `jt delete <id> [<id>...] --yes`. Favorite is unchanged unless --favorite or --unfavorite is explicit."
     )]
     Update(UpdateArgs),
+
+    #[command(
+        name = "apply",
+        about = "Apply per-job updates from a JSONL file (one transaction, one CSV refresh; never deletes)",
+        long_about = "Apply per-job updates from a JSONL file (--file PATH, or --file - for stdin).\n\n\
+Rows share one transaction and one CSV rewrite. Unless --dry-run or --no-backup, the command copies the full database once before writing (about 117 MB until a separate history-retention change lands). --dry-run plans without writing. --continue-on-error commits the rows that succeed.\n\n\
+jt apply cannot delete jobs. A delete key is a row error. Permanent deletion is only `jt delete <id> [<id>...] --yes`. An omitted favorite key does not change is_favorite."
+    )]
+    Apply(ApplyArgs),
 
     #[command(
         name = "delete",
@@ -303,8 +316,13 @@ pub struct AddArgs {
 
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
-    #[arg(help = "Job ID (full or prefix) or Job URL")]
-    pub target: String,
+    #[arg(
+        required = true,
+        num_args = 1..,
+        value_name = "ID",
+        help = "Job ID (full or unique prefix) or job URL. Repeat to apply the same flags to several jobs"
+    )]
+    pub targets: Vec<String>,
 
     #[arg(
         long,
@@ -449,6 +467,50 @@ pub struct UpdateArgs {
         help = "Clear the employment stability rationale while keeping the score for every job at the job's company"
     )]
     pub clear_employment_stability_rationale: bool,
+
+    #[arg(
+        long = "dry-run",
+        help = "Plan the batch without writing (two or more targets)"
+    )]
+    pub dry_run: bool,
+
+    #[arg(
+        long = "continue-on-error",
+        help = "Commit successful rows even if a later row fails (batch only)"
+    )]
+    pub continue_on_error: bool,
+
+    #[arg(
+        long = "no-backup",
+        help = "Skip the one pre-write copy of the full database (about 117 MB; batch only)"
+    )]
+    pub no_backup: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    #[arg(
+        short = 'F',
+        long = "file",
+        value_name = "PATH",
+        help = "JSONL file of updates, or - for stdin"
+    )]
+    pub file: PathBuf,
+
+    #[arg(long = "dry-run", help = "Validate and plan without writing")]
+    pub dry_run: bool,
+
+    #[arg(
+        long = "continue-on-error",
+        help = "Keep applying later rows after a failed row"
+    )]
+    pub continue_on_error: bool,
+
+    #[arg(
+        long = "no-backup",
+        help = "Skip the one pre-write copy of the full database (about 117 MB)"
+    )]
+    pub no_backup: bool,
 }
 
 #[derive(Debug, Args)]

@@ -195,7 +195,16 @@ jt add "https://boards.greenhouse.io/stripe/jobs/12345" --status wishlist --note
 jt update <job_id> --status applied --applied-at today --json
 jt note <job_id> "Recruiter phone screen scheduled for Friday" --json
 
-# Permanently delete (closed status keeps the job; pass --yes for agents)
+# Same flags on several jobs: one transaction, one CSV rewrite, and one pre-write
+# copy of the full database (about 117 MB) unless --no-backup. One-target
+# `jt update` is unchanged (same output, no batch backup). This does not
+# favorite a job and cannot delete. --dry-run writes nothing.
+jt update <id1> <id2> --status applied --json
+jt apply --file triage.jsonl --json
+jt apply --file triage.jsonl --dry-run --json
+jt apply --file - --continue-on-error --no-backup --json
+
+# Permanently delete (closed status keeps the job; jt apply cannot delete; pass --yes for agents)
 jt delete <job_id> --yes --json
 jt delete <id_prefix> <job_id_or_url> --yes --json
 
