@@ -196,13 +196,23 @@ jt update <job_id> --status applied --applied-at today --json
 jt note <job_id> "Recruiter phone screen scheduled for Friday" --json
 
 # Same flags on several jobs: one transaction, one CSV rewrite, and one pre-write
-# copy of the full database (about 117 MB) unless --no-backup. One-target
+# copy of the full database (about 117 MB) unless --no-backup; only the newest
+# such backup is kept in <data_dir>/backups/. One-target
 # `jt update` is unchanged (same output, no batch backup). This does not
 # favorite a job and cannot delete. --dry-run writes nothing.
 jt update <id1> <id2> --status applied --json
 jt apply --file triage.jsonl --json
 jt apply --file triage.jsonl --dry-run --json
 jt apply --file - --continue-on-error --no-backup --json
+
+# History retention: delete old runs / run_postings, careers snapshots and check
+# evidence (never jobs, events, companies or watches), then checkpoint + VACUUM.
+# Defaults: --keep-days 30 --keep-runs 50. --dry-run writes nothing. The sync
+# cycle also does this automatically at most once every 24 hours (VACUUM at most
+# weekly, and only when >= 16 MiB is reclaimable).
+jt maintenance prune --dry-run --json
+jt maintenance prune --json
+jt maintenance prune --keep-days 14 --keep-runs 24 --no-backup --json
 
 # Permanently delete (closed status keeps the job; jt apply cannot delete; pass --yes for agents)
 jt delete <job_id> --yes --json

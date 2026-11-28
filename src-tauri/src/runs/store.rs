@@ -49,7 +49,8 @@ pub const RUN_ABORTED_CATEGORY: &str = "run_aborted";
 
 /// SQL `IN` lists built from the enum `as_str` values (checked by a unit test).
 const OPEN_RUN_STATUSES: &str = "('queued','active','canceling')";
-const TERMINAL_RUN_STATUSES: &str = "('canceled','completed','completed_with_errors','error')";
+pub(crate) const TERMINAL_RUN_STATUSES: &str =
+    "('canceled','completed','completed_with_errors','error')";
 
 // ---------------------------------------------------------------------------
 // Inputs and outcomes

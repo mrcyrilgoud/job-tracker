@@ -1860,6 +1860,7 @@ where
         let coordinator = self.coordinator;
         let prune_at = finished_at.clone();
         let run_type = self.run_type;
+        let finished_run_id = self.run_id.clone();
         let state_changes = summary.as_ref().map(|s| s.state_changes.get()).unwrap_or(0);
         let stage_items = std::mem::take(&mut self.stage_items);
 
@@ -1912,6 +1913,7 @@ where
             ) {
                 log::warn!("[runs] prune_history failed: {err}");
             }
+            run_auto_maintenance_best_effort(&conn, &finished_run_id, &prune_at);
         }
 
         RunExecution {
@@ -2035,6 +2037,35 @@ fn insert_rejection(err: AppError) -> RunRejection {
 // ---------------------------------------------------------------------------
 
 /// One posting of a run being accepted.
+/// Time-based history retention (`maintenance::run_auto_maintenance`), at most
+/// once per 24 hours, after the count-based prune. Only the background worker
+/// and the CLI may VACUUM; the desktop app never does. Never fails a run.
+fn run_auto_maintenance_best_effort(conn: &Connection, run_id: &str, finished_at: &str) {
+    // The coordinator's clock (the wall clock in production), so time-based
+    // retention agrees with the timestamps the run just wrote.
+    let now = chrono::DateTime::parse_from_rfc3339(finished_at)
+        .map(|t| t.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|_| chrono::Utc::now());
+    let allow_vacuum = conn
+        .query_row("SELECT trigger FROM runs WHERE id = ?1", [run_id], |row| {
+            row.get::<_, String>(0)
+        })
+        .map(|trigger| trigger == Trigger::Cli.as_str() || trigger == Trigger::Launchd.as_str())
+        .unwrap_or(false);
+    match crate::maintenance::run_auto_maintenance(conn, now, allow_vacuum) {
+        Ok(outcome) => {
+            if let Some(counts) = outcome.pruned {
+                log::info!(
+                    "[maintenance] pruned {} history rows (vacuumed: {})",
+                    counts.total(),
+                    outcome.vacuumed
+                );
+            }
+        }
+        Err(err) => log::warn!("[maintenance] automatic history cleanup failed: {err}"),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PlannedPosting {
     /// Persisted/published form: bounded title and company, sanitized URL.
@@ -2317,6 +2348,46 @@ mod tests {
     use crate::runs::progress::{LegacyStage, RecordingSink};
     use crate::runs::store::{FinalizedPosting, TerminalRecord};
     use tempfile::TempDir;
+
+    fn auto_maintenance_fixture(trigger: &str) -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::migrate::migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO runs (id, run_type, status, trigger, owner_pid, owns_runner_lock, started_at,
+                               finished_at, stages_json, last_seq, updated_at)
+             VALUES ('r1','jobs_cycle','completed',?1,1,0,?2,?2,'[]',0,?2)",
+            rusqlite::params![trigger, T0],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn run_finalize_triggers_auto_maintenance_once_and_stamps_it() {
+        for trigger in ["desktop", "cli", "launchd"] {
+            let conn = auto_maintenance_fixture(trigger);
+            assert!(
+                crate::maintenance::get_setting(&conn, crate::maintenance::LAST_PRUNE_KEY)
+                    .unwrap()
+                    .is_none()
+            );
+            run_auto_maintenance_best_effort(&conn, "r1", "2026-03-02T10:00:00.000Z");
+            let stamp = crate::maintenance::get_setting(&conn, crate::maintenance::LAST_PRUNE_KEY)
+                .unwrap()
+                .expect("prune stamp written");
+            // A second call inside 24h is a no-op: the stamp does not move.
+            run_auto_maintenance_best_effort(&conn, "r1", "2026-03-02T10:00:00.000Z");
+            assert_eq!(
+                crate::maintenance::get_setting(&conn, crate::maintenance::LAST_PRUNE_KEY).unwrap(),
+                Some(stamp)
+            );
+            // The finished (only, newest) run is never pruned.
+            let runs: i64 = conn
+                .query_row("SELECT COUNT(*) FROM runs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(runs, 1);
+        }
+    }
 
     const T0: &str = "2026-03-01T10:00:00.000Z";
 

@@ -761,7 +761,8 @@ fn read_apply_text(file: &Path) -> AppResult<String> {
 
 /// Consistent snapshot of the open database into `<data_dir>/backups/` as
 /// `job-tracker-<UTC-timestamp>.db`. Colons in the timestamp are dashes so
-/// the name is safe on every filesystem.
+/// the name is safe on every filesystem. After a successful snapshot, older
+/// files with that exact naming are removed so only the newest remains.
 ///
 /// Uses SQLite's online backup API. A raw copy of `db` + `-wal` + `-shm`
 /// while this connection (or the GUI) has the file open can miss WAL frames
@@ -779,10 +780,66 @@ pub(crate) fn backup_db_once(conn: &Connection, paths: &DataPaths) -> AppResult<
     let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
     let dest = unique_backup_path(&dir, &stamp)?;
     if let Err(err) = copy_consistent_snapshot(conn, &dest) {
+        // The previous backup is left alone on failure.
         remove_partial_backup(&dest);
         return Err(err);
     }
+    // Only after the new snapshot is complete: keep just the newest one.
+    remove_older_cli_backups(&dir, &dest);
     Ok(dest)
+}
+
+/// True only for names `backup_db_once` produces:
+/// `job-tracker-YYYY-MM-DDTHH-MM-SSZ.db` or `job-tracker-<same stamp>-<n>.db`.
+pub(crate) fn is_cli_backup_file_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("job-tracker-")
+        .and_then(|r| r.strip_suffix(".db"))
+    else {
+        return false;
+    };
+    let bytes = rest.as_bytes();
+    // "YYYY-MM-DDTHH-MM-SSZ" is 20 bytes.
+    if bytes.len() < 20 {
+        return false;
+    }
+    let (stamp, tail) = bytes.split_at(20);
+    let shape = b"dddd-dd-ddTdd-dd-ddZ";
+    let stamp_ok = stamp.iter().zip(shape.iter()).all(|(c, s)| match s {
+        b'd' => c.is_ascii_digit(),
+        other => c == other,
+    });
+    if !stamp_ok {
+        return false;
+    }
+    match tail {
+        [] => true,
+        [b'-', digits @ ..] => !digits.is_empty() && digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
+}
+
+/// Delete older pre-write snapshots (and any `-wal` / `-shm` / `-journal`
+/// sidecars next to them) from `dir`, keeping `keep`. Touches only regular
+/// files whose names match [`is_cli_backup_file_name`]; subdirectories (such as
+/// old `backup-*` folders elsewhere) and every other file are left alone.
+/// Best effort: a file that cannot be removed is skipped.
+fn remove_older_cli_backups(dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        let is_file = entry.file_type().map(|t| t.is_file()).unwrap_or(false);
+        let name = entry.file_name();
+        if !is_file || !is_cli_backup_file_name(&name.to_string_lossy()) {
+            continue;
+        }
+        remove_partial_backup(&path);
+    }
 }
 
 fn unique_backup_path(dir: &Path, stamp: &str) -> AppResult<PathBuf> {

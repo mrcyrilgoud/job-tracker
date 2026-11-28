@@ -9,6 +9,7 @@ mod error;
 pub mod filtering;
 mod instant;
 mod jobs;
+pub mod maintenance;
 pub mod models;
 mod runner;
 mod runs;

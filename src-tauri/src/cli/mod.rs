@@ -2,6 +2,7 @@ pub mod apply;
 pub mod args;
 pub mod handlers;
 pub mod importer;
+pub mod maintenance;
 pub mod output;
 pub mod project;
 
@@ -234,6 +235,10 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
         Commands::Sync(_) => {
             let _conn = open_cli_connection_for_command(&paths, json, quiet)?;
             handlers::handle_sync(&paths, json, quiet).await?;
+        }
+        Commands::Maintenance(args) => {
+            let conn = open_cli_connection_for_command(&paths, json, quiet)?;
+            maintenance::handle_maintenance(&conn, &paths, args.command, json, quiet)?;
         }
         Commands::Scores(_) => unreachable!("score import is handled before command dispatch"),
     }
@@ -2338,6 +2343,114 @@ mod tests {
             .unwrap();
         assert_eq!(still, "in-wal");
         assert_eq!(backup_main_files(&paths).len(), 1);
+    }
+
+    #[test]
+    fn cli_backup_file_name_matches_only_what_backup_db_once_writes() {
+        for good in [
+            "job-tracker-2026-11-28T08-07-19Z.db",
+            "job-tracker-2026-11-28T08-07-19Z-2.db",
+            "job-tracker-2026-11-28T08-07-19Z-137.db",
+        ] {
+            assert!(handlers::is_cli_backup_file_name(good), "{good}");
+        }
+        for bad in [
+            "job-tracker.db",
+            "job-tracker-20261128-120719.db",
+            "job-tracker-2026-11-28T08-07-19Z.db-wal",
+            "job-tracker-2026-11-28T08-07-19Z-.db",
+            "job-tracker-2026-11-28T08-07-19Z-x.db",
+            "job-tracker-2026-11-28T08-07-19Z.json",
+            "job-tracker-2026-11-28T08:07:19Z.db",
+            "backup-20261009-115640",
+            "jobs.csv",
+            "my-job-tracker-2026-11-28T08-07-19Z.db",
+        ] {
+            assert!(!handlers::is_cli_backup_file_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn new_backup_removes_older_cli_backups_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('x');")
+            .unwrap();
+
+        let dir = paths.data_dir.join("backups");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old_a = dir.join("job-tracker-2020-01-01T00-00-00Z.db");
+        let old_b = dir.join("job-tracker-2020-01-01T00-00-00Z-2.db");
+        let old_wal = dir.join("job-tracker-2020-01-01T00-00-00Z.db-wal");
+        let keep_other_file = dir.join("job-tracker-notes.txt");
+        let keep_manual = dir.join("job-tracker-20201231-120000.db");
+        let keep_dir = dir.join("job-tracker-2020-01-01T00-00-00Z-3.db");
+        for f in [&old_a, &old_b, &old_wal, &keep_other_file, &keep_manual] {
+            std::fs::write(f, b"old").unwrap();
+        }
+        std::fs::create_dir(&keep_dir).unwrap();
+        // Sibling housekeeping that must never be touched.
+        let old_folder = paths.data_dir.join("backup-20261009-115640");
+        std::fs::create_dir_all(&old_folder).unwrap();
+        std::fs::write(old_folder.join("job-tracker.db"), b"oct").unwrap();
+
+        let dest = handlers::backup_db_once(&conn, &paths).unwrap();
+
+        assert!(dest.is_file());
+        assert!(!old_a.exists() && !old_b.exists() && !old_wal.exists());
+        assert!(keep_other_file.is_file());
+        assert!(keep_manual.is_file());
+        assert!(keep_dir.is_dir());
+        assert!(old_folder.join("job-tracker.db").is_file());
+        let snap = Connection::open(&dest).unwrap();
+        let v: String = snap.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap();
+        assert_eq!(v, "x");
+
+        // A second backup replaces the first: only the newest remains.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = handlers::backup_db_once(&conn, &paths).unwrap();
+        assert_ne!(second, dest);
+        assert!(second.is_file());
+        assert!(!dest.exists());
+        let remaining: Vec<_> = backup_main_files(&paths)
+            .into_iter()
+            .filter(|p| {
+                p.is_file()
+                    && handlers::is_cli_backup_file_name(&p.file_name().unwrap().to_string_lossy())
+            })
+            .collect();
+        assert_eq!(remaining, vec![second]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_backup_keeps_the_previous_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.execute_batch("CREATE TABLE t (v TEXT);").unwrap();
+        let first = handlers::backup_db_once(&conn, &paths).unwrap();
+
+        let dir = paths.data_dir.join("backups");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let result = handlers::backup_db_once(&conn, &paths);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        if result.is_ok() {
+            // Running as a user that ignores directory permissions (e.g. root):
+            // nothing to assert about the failure path.
+            return;
+        }
+        assert!(
+            first.is_file(),
+            "previous backup must survive a failed backup"
+        );
+        assert_eq!(backup_main_files(&paths), vec![first]);
     }
 
     #[test]

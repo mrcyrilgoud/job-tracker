@@ -134,7 +134,7 @@ jt exists --stdin --json"
         about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite",
         long_about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite.\n\n\
 One target keeps today's single-job update (same output, one CSV refresh, no pre-write backup). Repeat the target to apply the same flags to every job in one transaction and one CSV rewrite.\n\n\
---dry-run, --continue-on-error, and --no-backup apply only when two or more targets are given (or to `jt apply`). Unless --dry-run or --no-backup, a batch copies the full database once before writing (about 117 MB until a separate history-retention change lands).\n\n\
+--dry-run, --continue-on-error, and --no-backup apply only when two or more targets are given (or to `jt apply`). Unless --dry-run or --no-backup, a batch copies the full database once before writing (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept).\n\n\
 This command does not delete jobs. Setting status to closed keeps the job. Permanent deletion is `jt delete <id> [<id>...] --yes`. Favorite is unchanged unless --favorite or --unfavorite is explicit."
     )]
     Update(UpdateArgs),
@@ -143,7 +143,7 @@ This command does not delete jobs. Setting status to closed keeps the job. Perma
         name = "apply",
         about = "Apply per-job updates from a JSONL file (one transaction, one CSV refresh; never deletes)",
         long_about = "Apply per-job updates from a JSONL file (--file PATH, or --file - for stdin).\n\n\
-Rows share one transaction and one CSV rewrite. Unless --dry-run or --no-backup, the command copies the full database once before writing (about 117 MB until a separate history-retention change lands). --dry-run plans without writing. --continue-on-error commits the rows that succeed.\n\n\
+Rows share one transaction and one CSV rewrite. Unless --dry-run or --no-backup, the command copies the full database once before writing (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept). --dry-run plans without writing. --continue-on-error commits the rows that succeed.\n\n\
 jt apply cannot delete jobs. A delete key is a row error. Permanent deletion is only `jt delete <id> [<id>...] --yes`. An omitted favorite key does not change is_favorite."
     )]
     Apply(ApplyArgs),
@@ -183,6 +183,66 @@ jt apply cannot delete jobs. A delete key is a row error. Permanent deletion is 
 
     #[command(name = "scores", about = "Import company score files")]
     Scores(ScoresArgs),
+
+    #[command(
+        name = "maintenance",
+        about = "Database housekeeping (history retention)"
+    )]
+    Maintenance(MaintenanceArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct MaintenanceArgs {
+    #[command(subcommand)]
+    pub command: MaintenanceCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum MaintenanceCommands {
+    #[command(
+        name = "prune",
+        about = "Delete old run, snapshot and check-evidence history, then shrink the database",
+        long_about = "Delete history older than --keep-days from run history (runs + run_postings), careers_page_snapshots and posting_check_evidence, then checkpoint the WAL and VACUUM.\n\n\
+Only those history tables are touched. Jobs, job events (status history), companies, watches, notes and settings are never deleted. The newest row per entity is always kept: the newest terminal run, the newest careers snapshot per company, and per job the newest evidence row plus the newest conclusive (active/closed) one. Runs that are still active are never deleted. --keep-runs additionally caps how many terminal runs are kept (default 50, the same cap the app already applies after each run).\n\n\
+One transaction. Unless --dry-run or --no-backup, one pre-write snapshot is taken into <data-dir>/backups/ (older snapshots there are removed so only the newest remains). --dry-run reports what would be deleted and writes nothing. --no-vacuum skips the VACUUM (and its WAL truncate).\n\n\
+The background sync also runs this automatically at most once every 24 hours with the default policy; it VACUUMs at most weekly, and only when at least 16 MiB is reclaimable.",
+        after_help = "Examples:\n  \
+jt maintenance prune --dry-run --json\n  \
+jt maintenance prune --keep-days 14 --keep-runs 24\n  \
+jt maintenance prune --no-backup --no-vacuum --json"
+    )]
+    Prune(PruneArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PruneArgs {
+    #[arg(
+        long,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u32).range(1..=36500),
+        help = "Delete history older than this many days (the newest row per entity is always kept)"
+    )]
+    pub keep_days: u32,
+
+    #[arg(
+        long,
+        default_value_t = 50,
+        value_parser = clap::value_parser!(u32).range(1..=100000),
+        help = "Keep at most this many terminal runs (newest first)"
+    )]
+    pub keep_runs: u32,
+
+    #[arg(long, help = "Report what would be deleted; write nothing")]
+    pub dry_run: bool,
+
+    #[arg(long, help = "Skip the WAL truncate and VACUUM after pruning")]
+    pub no_vacuum: bool,
+
+    #[arg(
+        long,
+        help = "Skip the pre-write snapshot into <data-dir>/backups/ (about 117 MB until a prune shrinks the database)"
+    )]
+    pub no_backup: bool,
 }
 
 #[derive(Debug, Args)]
