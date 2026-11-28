@@ -301,7 +301,7 @@ flowchart LR
 
 ### CLI
 
-`cli/args.rs` defines global `--data-dir`, `--json`, `--quiet`, and `--run-jobs` flags, and the commands list, get, add, update, delete, note, description, stats, watches, and sync. Each following `Args` struct gives Clap its validation and help text. `jt delete` permanently removes jobs (full id, unique prefix, or URL) and refreshes the CSV mirror; `--status closed` still keeps the job.
+`cli/args.rs` defines global `--data-dir`, `--json`, `--quiet`, and `--run-jobs` flags, and the commands list, get, exists, add, update, delete, note, description, stats, watches, scores, and sync. Each following `Args` struct gives Clap its validation and help text. `jt exists` is a read-only canonical-URL check (exit 0 when every URL is tracked, 1 when any is not, 2 when the check cannot run). `jt delete` permanently removes jobs (full id, unique prefix, or URL) and refreshes the CSV mirror; `--status closed` still keeps the job.
 
 `cli/mod.rs:12-20` opens the CLI's own WAL connection and runs migrations. `run_cli` (22-91) resolves data paths, sends `--run-jobs` directly to the full-cycle handler, defaults no subcommand to `list`, and dispatches every subcommand to `cli/handlers.rs`. The handlers reuse the same service modules as Tauri, so terminal and GUI behavior share persistence rules.
 

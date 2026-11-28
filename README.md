@@ -171,6 +171,15 @@ jt stats --json
 # View job details and event history
 jt get <job_id_or_url> --json
 
+# Cheap URL de-dupe, including archived and closed jobs.
+# Exit 0 if every URL is tracked, 1 if any is not, 2 if the check cannot run.
+jt exists "https://boards.greenhouse.io/stripe/jobs/12345" --json
+jt exists "https://example.com/a" "https://example.com/b/?utm_source=x" --json
+jt exists --stdin --json <<'EOF'
+https://example.com/a
+https://example.com/b/
+EOF
+
 # Add job by URL (auto-scrapes title, company, location)
 jt add "https://boards.greenhouse.io/stripe/jobs/12345" --status wishlist --notes "Referred by Alex" --json
 

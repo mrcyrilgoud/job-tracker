@@ -81,6 +81,24 @@ pub enum Commands {
     #[command(name = "get", about = "Show full details, notes, and events for a job")]
     Get(GetArgs),
 
+    #[command(
+        name = "exists",
+        about = "Check whether posting URLs are already tracked",
+        long_about = "Check each posting URL against tracked jobs, including archived and closed jobs.\n\n\
+Matches the canonical URL stored for the job, using the same normalization as job create and `jt get`. \
+If that misses, an exact match on the stored raw URL is used. The command is read-only: it does not migrate, \
+write, refresh the CSV mirror, or report backfill conflicts.\n\n\
+Exit status: 0 when every URL is already tracked, 1 when any URL is not tracked, 2 when the check cannot run \
+(database missing or unreadable, stdin unreadable, or more than one job matches a URL). \
+A value that does not parse as a URL is reported as not tracked. \
+Argument-parsing failures still use the CLI parser's exit status.",
+        after_help = "Examples:\n  \
+jt exists \"https://boards.greenhouse.io/stripe/jobs/123\" --json\n  \
+jt exists \"https://example.com/a\" \"https://example.com/b/?utm_source=x\" --json\n  \
+jt exists --stdin --json"
+    )]
+    Exists(ExistsArgs),
+
     #[command(name = "add", about = "Add a job posting by URL (with auto-scraping)")]
     Add(AddArgs),
 
@@ -192,6 +210,18 @@ pub struct ListArgs {
 pub struct GetArgs {
     #[arg(help = "Job ID (full or prefix) or Job URL")]
     pub target: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ExistsArgs {
+    #[arg(help = "Posting URL to check. Repeat to check several in one call")]
+    pub urls: Vec<String>,
+
+    #[arg(
+        long,
+        help = "Read additional newline-separated posting URLs from stdin (blank lines are ignored)"
+    )]
+    pub stdin: bool,
 }
 
 #[derive(Debug, Args)]
