@@ -1,10 +1,11 @@
 use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::cli::args::{
-    AddArgs, DeleteArgs, DescriptionArgs, GetArgs, ListArgs, NoteArgs, UpdateArgs, WatchCommands,
-    WatchListArgs,
+    AddArgs, DeleteArgs, DescriptionArgs, ExistsArgs, GetArgs, ListArgs, NoteArgs, UpdateArgs,
+    WatchCommands, WatchListArgs,
 };
 use crate::cli::importer::{apply_import, format_summary, plan_import, ValidatedScoreFile};
 use crate::cli::output::{
@@ -47,18 +48,10 @@ pub fn resolve_target_job_id(conn: &Connection, target: &str) -> AppResult<Strin
         return Ok(id);
     }
 
-    // 2. Canonical URL exact match
+    // 2. Canonical URL exact match. `jt exists` uses this same lookup.
     if let Ok(canonical) = normalize_canonical_url(trimmed) {
-        if let Some(id) = conn
-            .query_row(
-                "SELECT id FROM jobs WHERE canonical_url = ?1",
-                params![canonical],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(map_sqlite)?
-        {
-            return Ok(id);
+        if let Some(hit) = job_hit_by_canonical_url(conn, &canonical)? {
+            return Ok(hit.id);
         }
     }
 
@@ -101,6 +94,228 @@ pub fn resolve_target_job_id(conn: &Connection, target: &str) -> AppResult<Strin
     }
 
     Err(AppError::from(format!("No job found matching '{trimmed}'")))
+}
+
+struct JobUrlHit {
+    id: String,
+    status: String,
+    canonical_url: String,
+}
+
+fn map_job_url_hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobUrlHit> {
+    Ok(JobUrlHit {
+        id: row.get(0)?,
+        status: row.get(1)?,
+        canonical_url: row.get(2)?,
+    })
+}
+
+/// Exact `canonical_url` lookup shared with `jt get`. Includes every status
+/// (archived and closed jobs stay in this table).
+fn job_hit_by_canonical_url(conn: &Connection, canonical: &str) -> AppResult<Option<JobUrlHit>> {
+    conn.query_row(
+        "SELECT id, status, canonical_url FROM jobs WHERE canonical_url = ?1",
+        params![canonical],
+        map_job_url_hit,
+    )
+    .optional()
+    .map_err(map_sqlite)
+}
+
+fn job_hits_by_exact_url(conn: &Connection, url: &str) -> AppResult<Vec<JobUrlHit>> {
+    let mut stmt = conn.prepare("SELECT id, status, canonical_url FROM jobs WHERE url = ?1")?;
+    let rows = stmt
+        .query_map(params![url], map_job_url_hit)
+        .map_err(map_sqlite)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite)
+}
+
+/// One `jt exists` row. `id` and `status` are omitted from JSON when the URL is not tracked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExistsResult {
+    pub url: String,
+    pub canonical_url: Option<String>,
+    pub exists: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
+fn exists_found(url: &str, hit: JobUrlHit) -> ExistsResult {
+    ExistsResult {
+        url: url.to_string(),
+        canonical_url: Some(hit.canonical_url),
+        exists: true,
+        id: Some(hit.id),
+        status: Some(hit.status),
+    }
+}
+
+const EXISTS_EXAMPLES: &str = "\
+  jt exists \"https://example.com/jobs/1\" --json
+  jt exists --stdin --json";
+
+/// Positionals first, then newline-separated stdin text when `stdin` is set.
+/// Blank stdin lines are skipped. An empty positional URL is an error.
+pub(crate) fn collect_exists_urls(
+    positionals: &[String],
+    stdin: Option<&str>,
+) -> AppResult<Vec<String>> {
+    let mut urls = Vec::new();
+    for raw in positionals {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::from(format!(
+                "URL cannot be empty.\n{EXISTS_EXAMPLES}"
+            )));
+        }
+        urls.push(trimmed.to_string());
+    }
+    if let Some(text) = stdin {
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_string());
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Err(AppError::from(format!(
+            "No URL specified.\n{EXISTS_EXAMPLES}"
+        )));
+    }
+    Ok(urls)
+}
+
+/// Resolve one posting URL the way jobs are stored: canonical URL first, then
+/// an exact match on the raw `url` column. `jt get`'s later substring search
+/// is not used here; a prefix of a tracked URL is not the same posting.
+pub(crate) fn lookup_url_exists(conn: &Connection, raw_url: &str) -> AppResult<ExistsResult> {
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return Err(AppError::from(format!(
+            "URL cannot be empty.\n{EXISTS_EXAMPLES}"
+        )));
+    }
+    let normalized = normalize_canonical_url(url).ok();
+    if let Some(canonical) = &normalized {
+        if let Some(hit) = job_hit_by_canonical_url(conn, canonical)? {
+            return Ok(exists_found(url, hit));
+        }
+    }
+
+    let mut raw_keys = vec![url.to_string()];
+    if let Some(canonical) = &normalized {
+        if canonical != url {
+            raw_keys.push(canonical.clone());
+        }
+    }
+    let mut hits: Vec<JobUrlHit> = Vec::new();
+    for key in &raw_keys {
+        for hit in job_hits_by_exact_url(conn, key)? {
+            if hits.iter().any(|existing| existing.id == hit.id) {
+                continue;
+            }
+            hits.push(hit);
+        }
+    }
+    match hits.len() {
+        0 => Ok(ExistsResult {
+            url: url.to_string(),
+            canonical_url: normalized,
+            exists: false,
+            id: None,
+            status: None,
+        }),
+        1 => Ok(exists_found(url, hits.remove(0))),
+        _ => {
+            let ids = hits
+                .iter()
+                .map(|hit| hit.id.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::from(format!(
+                "ambiguous URL '{url}' matches {} jobs: {ids}",
+                hits.len()
+            )))
+        }
+    }
+}
+
+pub(crate) fn format_exists_line(result: &ExistsResult) -> String {
+    let mut line = if result.exists {
+        format!(
+            "{} found {} {}",
+            result.url,
+            result.id.as_deref().unwrap_or("-"),
+            result.status.as_deref().unwrap_or("-"),
+        )
+    } else {
+        format!("{} not-found", result.url)
+    };
+    if let Some(canonical) = result.canonical_url.as_deref() {
+        if canonical != result.url {
+            line.push_str(" canonical=");
+            line.push_str(canonical);
+        }
+    }
+    line
+}
+
+pub(crate) fn exists_status_code(results: &[ExistsResult]) -> i32 {
+    if results.iter().all(|result| result.exists) {
+        0
+    } else {
+        1
+    }
+}
+
+pub(crate) fn exists_json_value(results: &[ExistsResult]) -> AppResult<serde_json::Value> {
+    let payload = if results.len() == 1 {
+        serde_json::to_value(&results[0])
+    } else {
+        serde_json::to_value(results)
+    };
+    payload.map_err(|err| AppError::from(format!("Failed to serialize exists result: {err}")))
+}
+
+fn print_exists_results(results: &[ExistsResult], json: bool) -> AppResult<()> {
+    if json {
+        let payload = exists_json_value(results)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&payload).map_err(|err| {
+                AppError::from(format!("Failed to serialize exists result: {err}"))
+            })?
+        );
+    } else {
+        for result in results {
+            println!("{}", format_exists_line(result));
+        }
+    }
+    Ok(())
+}
+
+/// Read-only URL de-dupe. Returns 0 when every URL is tracked and 1 when any is not.
+pub fn handle_exists(conn: &Connection, args: ExistsArgs, json: bool) -> AppResult<i32> {
+    let stdin = if args.stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|err| AppError::from(format!("Failed to read URLs from stdin: {err}")))?;
+        Some(buf)
+    } else {
+        None
+    };
+    let urls = collect_exists_urls(&args.urls, stdin.as_deref())?;
+    let mut results = Vec::with_capacity(urls.len());
+    for url in &urls {
+        results.push(lookup_url_exists(conn, url)?);
+    }
+    print_exists_results(&results, json)?;
+    Ok(exists_status_code(&results))
 }
 
 fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {

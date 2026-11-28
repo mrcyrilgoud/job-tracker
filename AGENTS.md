@@ -49,6 +49,7 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | --- | --- |
 | Pipeline overview | `jt stats --json` |
 | Search / de-dupe | `jt list --search "Stripe" --json` |
+| URL already tracked? | `jt exists "<url>" --json` |
 | Filter status | `jt list --status wishlist --json` |
 | Detail + history | `jt get <id_or_url> --json` |
 | Add from URL | `jt add "<url>" --status wishlist --notes "…" --json` |
@@ -61,6 +62,8 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Append note | `jt note <id> "Recruiter screen Friday" --json` |
 | Watch triage | `jt watches list --new-only --json` |
 | Full sync cycle | `jt sync --json` (or `--run-jobs`) |
+
+`jt exists <url> [<url> ...]` answers whether a posting URL is already tracked without listing every job. It normalizes each URL with the same canonical-URL logic used when storing jobs and resolving `jt get <url>`, then matches `canonical_url`. An exact match on the stored raw `url` is the fallback. Archived and closed jobs are included, and a match reports that job's `status`. The command is read-only: it does not create a database, migrate, write rows, refresh the CSV mirror, or report backfill conflicts. `--stdin` appends newline-separated URLs (blank lines are ignored). With `--json`, one URL prints an object `{"url", "canonicalUrl", "exists", "id", "status"}` (`id` and `status` are omitted when `exists` is false; `canonicalUrl` is null when the input does not parse as a URL). Several URLs print a JSON array of those objects, in input order. Exit 0 when every URL is tracked, 1 when any is not, and 2 when the check cannot run (database missing or unreadable, stdin unreadable, or more than one job matches). Argument-parsing failures still use the CLI parser's existing exit status. A URL that fails normalization is not tracked and counts toward exit 1.
 
 `closed` is a normal persisted status: setting it (GUI, `jt update --status closed`, or a CSV row) keeps the job, records a `status_changed` event, preserves history, round-trips through CSV, and is counted in stats / `jt list --status closed`. It no longer deletes the job. Archiving (`archived`) is separate. Permanent deletion is `jt delete <id> --yes` (or the explicit Delete action in the app). Pass `--yes` so the command does not prompt; a missing or ambiguous id deletes nothing and exits nonzero.
 
