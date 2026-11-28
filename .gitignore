@@ -44,3 +44,6 @@ yarn-error.log*
 .gstack/
 /output/
 /tmp/
+
+# Kiro CLI per-spec progress (regenerated locally)
+.kiro/specs/*/tasks.meta.json
