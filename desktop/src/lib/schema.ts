@@ -229,6 +229,7 @@ export type JobListSortField =
   | "appliedAt"
   | "postingDate"
   | "appeal"
+  | "applicationEase"
   | "companyName"
   | "companyStability"
   | "employmentStability";

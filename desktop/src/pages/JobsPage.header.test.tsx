@@ -73,7 +73,7 @@ type HeaderVariant = {
   isAppliedTab: boolean;
 };
 
-const sortFields: JobListSortField[] = ["appliedAt", "postingDate", "appeal", "companyName"];
+const sortFields: JobListSortField[] = ["appliedAt", "postingDate", "appeal", "applicationEase", "companyName"];
 
 const headerVariantArb: fc.Arbitrary<HeaderVariant> = fc.record({
   filter: fc.oneof(
@@ -294,8 +294,8 @@ describe("JobsPage header title/toolbar layout contract", () => {
     const orderSelect = host.querySelector<HTMLSelectElement>("#jobs-sort-order")!;
     expect([...sortSelect.options].map((o) => o.value)).toEqual(
       appliedTab
-        ? ["appliedAt", "postingDate", "appeal", "companyStability", "employmentStability", "companyName"]
-        : ["postingDate", "appeal", "companyStability", "employmentStability", "companyName"],
+        ? ["appliedAt", "postingDate", "appeal", "applicationEase", "companyStability", "employmentStability", "companyName"]
+        : ["postingDate", "appeal", "applicationEase", "companyStability", "employmentStability", "companyName"],
     );
     expect([...sortSelect.options].some((o) => o.textContent === "Date applied")).toBe(appliedTab);
     expect(sortSelect.value).toBe(sort.field);

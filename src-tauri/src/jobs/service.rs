@@ -498,6 +498,12 @@ fn jobs_page_order_by(sort_spec: JobListSort, applied_tab: bool) -> &'static str
         (JobListSortField::EmploymentStability, JobListSortDirection::Descending) => {
             " ORDER BY (c.employment_stability IS NULL) ASC, c.employment_stability DESC, j.id ASC"
         }
+        (JobListSortField::ApplicationEase, JobListSortDirection::Ascending) => {
+            " ORDER BY (j.application_ease IS NULL) ASC, j.application_ease ASC, j.id ASC"
+        }
+        (JobListSortField::ApplicationEase, JobListSortDirection::Descending) => {
+            " ORDER BY (j.application_ease IS NULL) ASC, j.application_ease DESC, j.id ASC"
+        }
         (JobListSortField::Appeal, JobListSortDirection::Ascending) => {
             " ORDER BY (j.appeal IS NULL) ASC, j.appeal ASC, j.id ASC"
         }
@@ -582,6 +588,15 @@ fn append_sort_spec_cursor(
             values.push(Box::new(value.to_string()));
             values.push(Box::new(value.to_string()));
             values.push(Box::new(cursor.id.clone()));
+        }
+        JobListSortField::ApplicationEase => {
+            append_nullable_score_cursor(
+                where_sql,
+                values,
+                "j.application_ease",
+                sort_spec.direction,
+                cursor,
+            )?;
         }
         JobListSortField::Appeal => {
             append_nullable_score_cursor(
@@ -1209,6 +1224,9 @@ pub(crate) fn list_jobs_page_sized(
                     JobListSortField::AppliedAt => item.job.applied_at.clone(),
                     JobListSortField::PostingDate => Some(created_at.clone()),
                     JobListSortField::Appeal => item.job.appeal.map(|score| score.to_string()),
+                    JobListSortField::ApplicationEase => {
+                        item.job.application_ease.map(|score| score.to_string())
+                    }
                     JobListSortField::CompanyStability => {
                         item.job.company_stability.map(|score| score.to_string())
                     }
@@ -3098,6 +3116,74 @@ mod tests {
     }
 
     #[test]
+    fn jobs_page_ease_sort_orders_scores_and_paginates_nulls_last() {
+        let conn = test_connection();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at)
+             VALUES ('ease-company', 'Ease Company', '2026-01-01', '2026-01-01')",
+            [],
+        )
+        .unwrap();
+        for (id, score) in [
+            ("ease-a", Some(5_i64)),
+            ("ease-b", Some(1_i64)),
+            ("ease-c", Some(5_i64)),
+            ("ease-d", None),
+            ("ease-e", Some(3_i64)),
+            ("ease-f", None),
+        ] {
+            let url = format!("https://example.test/{id}");
+            conn.execute(
+                "INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                                   posting_state, source, application_ease, created_at, updated_at)
+                 VALUES (?1, 'ease-company', ?1, ?2, ?2, 'applied',
+                         'active', 'manual', ?3, '2026-01-01', '2026-01-01')",
+                params![id, url, score],
+            )
+            .unwrap();
+        }
+        for (direction, expected) in [
+            (
+                JobListSortDirection::Descending,
+                ["ease-a", "ease-c", "ease-e", "ease-b", "ease-d", "ease-f"],
+            ),
+            (
+                JobListSortDirection::Ascending,
+                ["ease-b", "ease-e", "ease-a", "ease-c", "ease-d", "ease-f"],
+            ),
+        ] {
+            for status in [None, Some("applied".to_string())] {
+                let mut cursor = None;
+                let mut ids = Vec::new();
+                loop {
+                    let page = list_jobs_page_sized(
+                        &conn,
+                        JobFilters {
+                            status: status.clone(),
+                            ..JobFilters::default()
+                        },
+                        JobSort::NewestPosting,
+                        Some(JobListSort {
+                            field: JobListSortField::ApplicationEase,
+                            direction,
+                        }),
+                        cursor,
+                        1,
+                    )
+                    .unwrap();
+                    ids.extend(page.jobs.into_iter().map(|item| item.job.id));
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
+                    assert!(ids.len() < 7, "pagination must advance");
+                }
+                assert_eq!(ids, expected);
+            }
+        }
+    }
+
+    #[test]
     fn jobs_page_sort_cursors_cover_duplicate_and_null_keys() {
         let conn = test_connection();
         let companies = [
@@ -3152,6 +3238,7 @@ mod tests {
             JobListSortField::AppliedAt,
             JobListSortField::PostingDate,
             JobListSortField::Appeal,
+            JobListSortField::ApplicationEase,
             JobListSortField::CompanyName,
             JobListSortField::CompanyStability,
             JobListSortField::EmploymentStability,

@@ -251,6 +251,27 @@ describe("JobsPage live search suggestions", () => {
     expect(host.textContent).not.toContain("new roles from your watches");
   });
 
+  it.each(["/", "/?status=applied&view=board"])("sorts by Ease in both directions from %s", async (url) => {
+    await mount(url);
+    const field = host.querySelector<HTMLSelectElement>('select[aria-label="Sort by"]')!;
+    expect(Array.from(field.options).find((option) => option.value === "applicationEase")?.text).toBe("Ease");
+    await act(async () => {
+      selectValue(field, "applicationEase");
+    });
+    expect(apiMocks.listJobsPage.mock.calls.at(-1)?.[3]).toEqual({
+      field: "applicationEase", direction: "descending",
+    });
+    await act(async () => {
+      selectValue(host.querySelector<HTMLSelectElement>('select[aria-label="Sort order"]')!, "ascending");
+    });
+    expect(apiMocks.listJobsPage.mock.calls.at(-1)?.[3]).toEqual({
+      field: "applicationEase", direction: "ascending",
+    });
+    const params = new URLSearchParams(host.querySelector('[data-testid="location-search"]')?.textContent ?? "");
+    expect(params.get("sortBy")).toBe("applicationEase");
+    expect(params.get("sortOrder")).toBe("ascending");
+  });
+
   it("defaults Applied to date applied descending and syncs its field and order to the URL", async () => {
     apiMocks.listJobsPage.mockImplementation(async (_filters, _cursor, requestedSort, requestedSortSpec) => ({
       jobs: [makeJob(`sort-${requestedSort ?? "default"}`, "Sorted role")],

@@ -19,6 +19,7 @@ const SORT_FIELDS: readonly JobListSortField[] = [
   "appliedAt",
   "postingDate",
   "appeal",
+  "applicationEase",
   "companyName",
   "companyStability",
   "employmentStability",

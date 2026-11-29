@@ -1121,6 +1121,7 @@ export function JobsPage() {
                   {isAppliedTab ? <option value="appliedAt">Date applied</option> : null}
                   <option value="postingDate">Date added</option>
                   <option value="appeal">Appeal</option>
+                  <option value="applicationEase">Ease</option>
                   <option value="companyStability">Company stability</option>
                   <option value="employmentStability">Employment stability</option>
                   <option value="companyName">Company name</option>

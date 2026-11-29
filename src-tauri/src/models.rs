@@ -197,6 +197,7 @@ pub enum JobListSortField {
     AppliedAt,
     PostingDate,
     Appeal,
+    ApplicationEase,
     CompanyName,
     CompanyStability,
     EmploymentStability,
