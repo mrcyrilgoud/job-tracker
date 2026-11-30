@@ -57,6 +57,57 @@ mod jobs_page {
     }
 
     #[test]
+    #[ignore = "report-only CLI projection measurement"]
+    fn cli_projection_and_large_history() {
+        let conn = seeded_connection();
+        for i in 0..6_000 {
+            conn.execute("INSERT INTO job_events(id,job_id,type,note,occurred_at) VALUES(?1,'bench-job-0000','note_added',?2,'2026-01-01T00:00:00Z')",
+                params![format!("history-{i}"), "Event history ".repeat(20)]).unwrap();
+        }
+        let compact = crate::cli::read::ReadProjection::new(&[], false).unwrap();
+        for name in [
+            "list_full",
+            "list_compact",
+            "get_full_history",
+            "get_compact",
+        ] {
+            let mut samples = Vec::new();
+            for iteration in 0..33 {
+                let start = Instant::now();
+                let bytes = match name {
+                    "list_full" => serde_json::to_vec(
+                        &crate::jobs::service::list_jobs(&conn, JobFilters::default()).unwrap(),
+                    )
+                    .unwrap()
+                    .len(),
+                    "list_compact" => {
+                        serde_json::to_vec(&compact.list(&conn, &JobFilters::default()).unwrap())
+                            .unwrap()
+                            .len()
+                    }
+                    "get_full_history" => serde_json::to_vec(
+                        &crate::jobs::service::get_job_detail(&conn, "bench-job-0000").unwrap(),
+                    )
+                    .unwrap()
+                    .len(),
+                    _ => serde_json::to_vec(&compact.detail(&conn, "bench-job-0000").unwrap())
+                        .unwrap()
+                        .len(),
+                };
+                std::hint::black_box(bytes);
+                if iteration >= 3 {
+                    samples.push(start.elapsed());
+                }
+            }
+            report_samples(
+                name,
+                "5,000 jobs with 8 KB descriptions and 6,000 events on one job",
+                samples,
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "report-only Jobs page performance measurement"]
     fn search_and_page_5000_jobs() {
         let conn = seeded_connection();

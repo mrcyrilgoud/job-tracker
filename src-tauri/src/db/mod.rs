@@ -14,12 +14,51 @@ pub mod paths;
 
 pub use paths::{resolve_data_dir, DataPaths};
 
+// Version 0 is the unversioned legacy schema. Bump this when adding schema
+// or bootstrap work so existing databases run the complete migration again.
+pub(crate) const SCHEMA_VERSION: i64 = 1;
+
+pub(crate) fn schema_is_current(conn: &Connection) -> AppResult<bool> {
+    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(AppError::from(format!(
+            "Database schema version {version} is newer than supported version {SCHEMA_VERSION}"
+        )));
+    }
+    Ok(version == SCHEMA_VERSION)
+}
+
 /// Apply the standard SQLite settings and schema used by app database handles.
 pub(crate) fn configure_app_connection(conn: &Connection) -> AppResult<()> {
-    conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "busy_timeout", 5000i32)?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    migrate::migrate(conn)?;
+    if schema_is_current(conn)? {
+        // Online backups use a standalone rollback-journal database. Restoring
+        // one must still restore the app's WAL setting, without rerunning DDL.
+        let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" && conn.path().is_some_and(|path| !path.is_empty()) {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        return Ok(());
+    }
+    // Existing schemas have no version marker. Serialize their additive
+    // migration across app/CLI processes, then recheck after taking the lock.
+    let _lock = if let Some(path) = conn.path().filter(|path| !path.is_empty()) {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(format!("{path}.migration.lock"))?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        Some(file)
+    } else {
+        None
+    };
+    if !schema_is_current(conn)? {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        migrate::migrate(conn)?;
+    }
     Ok(())
 }
 

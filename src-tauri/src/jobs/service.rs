@@ -167,7 +167,7 @@ pub async fn resolve_title_from_url(url: &str, title: Option<&str>) -> String {
     title_from_metadata(url, metadata.as_ref())
 }
 
-fn title_from_metadata(url: &str, metadata: Option<&JobMetadata>) -> String {
+pub(crate) fn title_from_metadata(url: &str, metadata: Option<&JobMetadata>) -> String {
     metadata
         .and_then(|metadata| metadata.title.clone())
         .unwrap_or_else(|| guess_title_from_url(url))
@@ -1030,7 +1030,9 @@ fn append_job_filters(
     }
 }
 
-fn job_filter_sql(filters: &JobFilters) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
+pub(crate) fn job_filter_sql(
+    filters: &JobFilters,
+) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
     let mut sql = String::from(" WHERE 1=1");
     let mut values = Vec::new();
     append_job_filters(&mut sql, &mut values, filters);
@@ -1536,6 +1538,15 @@ pub fn get_job_detail(conn: &Connection, job_id: &str) -> AppResult<Option<JobDe
         return Ok(None);
     };
 
+    Ok(Some(JobDetail {
+        job,
+        company,
+        events: get_job_events(conn, job_id)?,
+        attached: get_job_attachments(conn, job_id)?,
+    }))
+}
+
+pub(crate) fn get_job_events(conn: &Connection, job_id: &str) -> AppResult<Vec<JobEvent>> {
     let mut events_stmt = conn
         .prepare(
             "SELECT id, job_id, type, note, occurred_at FROM job_events WHERE job_id = ?1 ORDER BY occurred_at DESC",
@@ -1555,6 +1566,13 @@ pub fn get_job_detail(conn: &Connection, job_id: &str) -> AppResult<Option<JobDe
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sqlite)?;
 
+    Ok(events)
+}
+
+pub(crate) fn get_job_attachments(
+    conn: &Connection,
+    job_id: &str,
+) -> AppResult<Vec<AttachedDocument>> {
     let mut att_stmt = conn
         .prepare(
             "SELECT jd.id, jd.job_id, jd.document_id, jd.kind, jd.used_at,
@@ -1588,12 +1606,7 @@ pub fn get_job_detail(conn: &Connection, job_id: &str) -> AppResult<Option<JobDe
         .collect::<Result<Vec<_>, _>>()
         .map_err(map_sqlite)?;
 
-    Ok(Some(JobDetail {
-        job,
-        company,
-        events,
-        attached,
-    }))
+    Ok(attached)
 }
 
 /// `null` becomes `Some(None)` (an explicit clear). A missing field stays
@@ -1693,6 +1706,105 @@ fn update_score_field<T: Clone>(field: &Option<Option<T>>) -> OptionalField<Opti
 
 use serde::Deserialize;
 
+fn score_input(updates: &UpdateJobInput) -> crate::company_scores::ScoreWriteInput {
+    crate::company_scores::ScoreWriteInput {
+        company_stability: update_score_field(&updates.company_stability),
+        employment_stability: update_score_field(&updates.employment_stability),
+        company_stability_rationale: update_score_field(&updates.company_stability_rationale),
+        company_stability_citations: update_score_field(&updates.company_stability_citations),
+        employment_stability_rationale: update_score_field(&updates.employment_stability_rationale),
+        employment_stability_citations: update_score_field(&updates.employment_stability_citations),
+        source: ScoreSource::Manual,
+        scored_at_override: None,
+    }
+}
+
+/// Preview effective values without performing speculative writes. The caller
+/// holds a write reservation when using this to decide whether to back up.
+pub(crate) fn job_update_would_change(
+    conn: &Connection,
+    job_id: &str,
+    updates: &UpdateJobInput,
+) -> AppResult<bool> {
+    let job = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+    if let Some(Some(score)) = updates.appeal {
+        checked_appeal(score).map_err(AppError::from)?;
+    }
+    if let Some(Some(score)) = updates.application_ease {
+        checked_application_ease(score).map_err(AppError::from)?;
+    }
+    if let Some(Some(score)) = updates.company_stability {
+        checked_company_stability(score).map_err(AppError::from)?;
+    }
+    if let Some(Some(score)) = updates.employment_stability {
+        checked_employment_stability(score).map_err(AppError::from)?;
+    }
+    let min = updates.salary_min.unwrap_or(job.salary_min);
+    let max = updates.salary_max.unwrap_or(job.salary_max);
+    if min.is_some_and(|n| n < 0)
+        || max.is_some_and(|n| n < 0)
+        || matches!((min,max), (Some(a),Some(b)) if a > b)
+    {
+        return Err(AppError::from(
+            "Salary must use non-negative USD amounts with minimum no greater than maximum",
+        ));
+    }
+    if let Some(name) = &updates.company_name {
+        if name.trim().is_empty() {
+            return Err(AppError::from("Company name cannot be empty"));
+        }
+        let destination: Option<String> = conn
+            .query_row(
+                "SELECT id FROM companies WHERE name = ?1 COLLATE NOCASE",
+                [name.trim()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if destination.as_deref() != Some(&job.company_id) {
+            return Ok(true);
+        }
+    }
+    if let Some(url) = &updates.url {
+        let canonical = normalize_canonical_url(url.trim()).map_err(AppError::from)?;
+        if url.trim() != job.url || canonical != job.canonical_url {
+            return Ok(true);
+        }
+    }
+    let status = updates.status.as_deref().unwrap_or(&job.status);
+    let implicit_applied =
+        updates.applied_at.is_none() && status == "applied" && job.applied_at.is_none();
+    let fields_changed = updates.title.as_ref().is_some_and(|v| v != &job.title)
+        || status != job.status
+        || implicit_applied
+        || updates
+            .applied_at
+            .as_ref()
+            .is_some_and(|v| v != &job.applied_at)
+        || updates.notes.as_ref().is_some_and(|v| v != &job.notes)
+        || updates
+            .description
+            .as_ref()
+            .is_some_and(|v| v != &job.description)
+        || updates
+            .location
+            .as_ref()
+            .is_some_and(|v| v != &job.location)
+        || updates
+            .is_new_from_watch
+            .is_some_and(|v| v != job.is_new_from_watch)
+        || updates.is_favorite.is_some_and(|v| v != job.is_favorite)
+        || min != job.salary_min
+        || max != job.salary_max
+        || updates.appeal.is_some_and(|v| v != job.appeal)
+        || updates
+            .application_ease
+            .is_some_and(|v| v != job.application_ease);
+    // Validate score metadata even when an ordinary job field also changes.
+    let scores_changed =
+        crate::company_scores::would_change(conn, &job.company_id, &score_input(updates))?;
+    Ok(fields_changed || scores_changed)
+}
+
 pub fn update_job(
     conn: &Connection,
     job_id: &str,
@@ -1719,6 +1831,9 @@ fn update_job_inner(
     job_id: &str,
     updates: UpdateJobInput,
 ) -> AppResult<JobDetail> {
+    if !job_update_would_change(conn, job_id, &updates)? {
+        return get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"));
+    }
     let existing = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     // Validate score values before resolving a destination company. This keeps
     // invalid score requests side-effect free, including for new company names.
@@ -1778,28 +1893,7 @@ fn update_job_inner(
         || updates.employment_stability_rationale.is_some()
         || updates.employment_stability_citations.is_some();
     if score_requested {
-        write_company_scores(
-            conn,
-            &company_id,
-            &crate::company_scores::ScoreWriteInput {
-                company_stability: update_score_field(&updates.company_stability),
-                employment_stability: update_score_field(&updates.employment_stability),
-                company_stability_rationale: update_score_field(
-                    &updates.company_stability_rationale,
-                ),
-                company_stability_citations: update_score_field(
-                    &updates.company_stability_citations,
-                ),
-                employment_stability_rationale: update_score_field(
-                    &updates.employment_stability_rationale,
-                ),
-                employment_stability_citations: update_score_field(
-                    &updates.employment_stability_citations,
-                ),
-                source: ScoreSource::Manual,
-                scored_at_override: None,
-            },
-        )?;
+        write_company_scores(conn, &company_id, &score_input(&updates))?;
     }
 
     let next_status = updates

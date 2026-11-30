@@ -352,6 +352,8 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     CREATE INDEX IF NOT EXISTS jobs_company_id_updated_at_idx ON jobs(company_id, updated_at);
     CREATE INDEX IF NOT EXISTS jobs_status_updated_at_idx ON jobs(status, updated_at);
     CREATE INDEX IF NOT EXISTS jobs_posting_state_updated_at_idx ON jobs(posting_state, updated_at);
+    CREATE INDEX IF NOT EXISTS jobs_open_watch_cursor_idx
+      ON jobs(posting_state, updated_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS jobs_is_new_from_watch_updated_at_idx ON jobs(is_new_from_watch, updated_at);
     CREATE INDEX IF NOT EXISTS jobs_watch_state_updated_at_idx ON jobs(is_new_from_watch, posting_state, updated_at);
     CREATE INDEX IF NOT EXISTS jobs_watch_cursor_idx
@@ -589,6 +591,9 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     // steps are idempotent and guarded by key-absent checks (Req 14.1–14.7).
     crate::filtering::resolver::migrate_legacy_settings(conn)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    // Never mark a partially completed migration current.
+    conn.pragma_update(None, "user_version", super::SCHEMA_VERSION)?;
 
     Ok(())
 }

@@ -30,8 +30,7 @@ use crate::jobs::service::{
     add_job_event, archive_job, create_job_from_url_with_careers, date_column, date_from_boundary,
     date_to_boundary, delete_jobs, dismiss_watch_job, get_job_by_id, get_job_detail,
     get_pipeline_counts, get_weekly_activity, job_cols, list_jobs, map_job,
-    parse_updated_since_bound, partition_statuses, reset_dismissed_watch_job,
-    resolve_title_from_url, retain_watch_positions_matching_criteria, save_open_watch_job,
+    parse_updated_since_bound, partition_statuses, reset_dismissed_watch_job, save_open_watch_job,
     set_job_favorite, unarchive_job, update_job, validate_date_range, JobFilters, UpdateJobInput,
     JOB_COL_COUNT,
 };
@@ -573,25 +572,18 @@ pub fn handle_list(
         limit: args.limit,
     };
 
+    if json && (args.projection.compact || !args.projection.fields.is_empty()) {
+        let projection = super::read::ReadProjection::new(&args.projection.fields, false)?;
+        print_raw_json_minified(&projection.list(conn, &filters)?);
+        return Ok(());
+    }
     let mut jobs = list_jobs(conn, filters)?;
     if let Some(limit) = args.limit {
         jobs.truncate(limit);
     }
 
     if json {
-        // Projection applies to --json only. With neither --compact nor
-        // --fields, keep today's full nested JobListItem payload (Req 2.7).
-        if args.projection.compact || !args.projection.fields.is_empty() {
-            let projected = crate::cli::project::project_list(
-                &jobs,
-                &args.projection.fields,
-                args.projection.compact,
-                false,
-            )?;
-            print_raw_json_minified(&projected);
-        } else {
-            print_json(&jobs);
-        }
+        print_json(&jobs);
     } else {
         // Table output is unchanged; --fields / --compact are ignored here
         // (documented in --help as applying to --json only).
@@ -601,23 +593,24 @@ pub fn handle_list(
 }
 
 pub fn handle_get(conn: &Connection, args: GetArgs, json: bool) -> AppResult<()> {
+    let projection = if json && (args.projection.compact || !args.projection.fields.is_empty()) {
+        Some(super::read::ReadProjection::new(
+            &args.projection.fields,
+            false,
+        )?)
+    } else {
+        None
+    };
     let job_id = resolve_target_job_id(conn, &args.target)?;
+    if let Some(projection) = projection {
+        print_raw_json_minified(&projection.detail(conn, &job_id)?);
+        return Ok(());
+    }
     let detail = get_job_detail(conn, &job_id)?
         .ok_or_else(|| AppError::from(format!("Job with ID {job_id} not found")))?;
 
     if json {
-        // Projection applies to --json only. With neither flag, keep today's
-        // full nested JobDetail payload (events / attached included).
-        if args.projection.compact || !args.projection.fields.is_empty() {
-            let projected = crate::cli::project::project_detail(
-                &detail,
-                &args.projection.fields,
-                args.projection.compact,
-            )?;
-            print_raw_json_minified(&projected);
-        } else {
-            print_json(&detail);
-        }
+        print_json(&detail);
     } else {
         format_job_detail(&detail);
     }
@@ -638,12 +631,9 @@ pub async fn handle_add(
 
     // Resolve metadata via scraper
     let (resolved_title, resolved_company, resolved_description, resolved_location) = {
-        let meta = resolve_job_metadata(url).await.ok();
-        let title = if let Some(t) = args.title.filter(|s| !s.trim().is_empty()) {
-            t
-        } else {
-            resolve_title_from_url(url, None).await
-        };
+        let (meta, title) =
+            resolve_add_metadata_with(url, args.title.as_deref(), || resolve_job_metadata(url))
+                .await;
         let company = if let Some(c) = args.company.filter(|s| !s.trim().is_empty()) {
             Some(c)
         } else {
@@ -711,6 +701,23 @@ pub async fn handle_add(
     Ok(())
 }
 
+async fn resolve_add_metadata_with<F, Fut>(
+    url: &str,
+    title: Option<&str>,
+    fetch: F,
+) -> (Option<crate::jobs::metadata::JobMetadata>, String)
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = AppResult<crate::jobs::metadata::JobMetadata>>,
+{
+    let metadata = fetch().await.ok();
+    let title = title
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::jobs::service::title_from_metadata(url, metadata.as_ref()));
+    (metadata, title)
+}
+
 /// Apply a JSONL file. The file (or stdin when `--file -`) is read before
 /// SQLite is opened, so a missing file does not create or migrate a database.
 ///
@@ -732,6 +739,8 @@ pub(crate) fn apply_text(
     json: bool,
     quiet: bool,
 ) -> AppResult<()> {
+    let _transaction =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let prepared = prepare_apply_rows(conn, text)?;
     run_batch(
         conn,
@@ -909,9 +918,9 @@ fn remove_partial_backup(dest: &Path) {
 
 /// One pre-write snapshot for a batch that is about to write.
 ///
-/// `--no-backup` skips it. Callers invoke this once, immediately before
-/// `BEGIN IMMEDIATE`, and not on `--dry-run`, a one-target update, or a batch
-/// rejected before any write. Failure returns before `BEGIN IMMEDIATE`.
+/// `--no-backup` skips it. The caller holds a write reservation but has not
+/// modified rows. Unchanged batches, dry-runs, and single-target updates skip
+/// the backup. A backup failure aborts before any write.
 fn pre_write_backup(
     conn: &Connection,
     paths: &DataPaths,
@@ -920,7 +929,22 @@ fn pre_write_backup(
     if no_backup {
         return Ok(None);
     }
-    Ok(Some(backup_db_once(conn, paths)?.display().to_string()))
+    // The caller reserves the writer before resolving targets. A separate
+    // reader sees the committed pre-write state without trying to back up a
+    // source handle that already owns a write transaction.
+    let reader = if !conn.is_autocommit() {
+        Some(Connection::open_with_flags(
+            &paths.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?)
+    } else {
+        None
+    };
+    Ok(Some(
+        backup_db_once(reader.as_ref().unwrap_or(conn), paths)?
+            .display()
+            .to_string(),
+    ))
 }
 
 struct BatchFlags {
@@ -951,7 +975,7 @@ impl BatchFlags {
 #[serde(rename_all = "camelCase")]
 struct BatchSummary {
     dry_run: bool,
-    /// Set only when this batch copied the database before `BEGIN IMMEDIATE`.
+    /// Set only when this batch copied the database before changing rows.
     /// Null on `--dry-run`, `--no-backup`, and a batch rejected before writes.
     backup_path: Option<String>,
     applied: usize,
@@ -990,6 +1014,7 @@ enum BatchWrite {
     ReadyToCommit {
         results: Vec<BatchRowResult>,
         applied: usize,
+        changed: bool,
         primary_error: Option<String>,
     },
     /// Outer transaction was rolled back. Do not commit or refresh the CSV.
@@ -1008,6 +1033,8 @@ pub(crate) fn handle_batch_update(
     json: bool,
     quiet: bool,
 ) -> AppResult<()> {
+    let _transaction =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let prepared = prepare_update_rows(conn, &args)?;
     run_batch(
         conn,
@@ -1222,6 +1249,38 @@ fn apply_mapped(conn: &Connection, job_id: &str, action: MappedUpdate) -> AppRes
     }
 }
 
+fn mapped_would_change(conn: &Connection, job_id: &str, action: &MappedUpdate) -> AppResult<bool> {
+    match action {
+        MappedUpdate::Fields(input) => {
+            crate::jobs::service::job_update_would_change(conn, job_id, input)
+        }
+        MappedUpdate::Archive => {
+            let job =
+                get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+            Ok(job.status != "archived")
+        }
+        MappedUpdate::Unarchive => {
+            let job =
+                get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+            crate::jobs::service::job_update_would_change(
+                conn,
+                job_id,
+                &UpdateJobInput {
+                    status: Some(
+                        if job.applied_at.is_some() {
+                            "applied"
+                        } else {
+                            "wishlist"
+                        }
+                        .into(),
+                    ),
+                    ..Default::default()
+                },
+            )
+        }
+    }
+}
+
 fn apply_in_savepoint(
     conn: &Connection,
     job_id: &str,
@@ -1263,15 +1322,26 @@ fn run_batch(
     let any_failed = prepared
         .iter()
         .any(|row| matches!(row, Prepared::Failed { .. }));
-    // Resolve failures and dry-run never open a transaction, so they cannot
-    // write a row or refresh the CSV. Duplicate ids are rejected earlier.
+    // A write reservation protects target resolution; these paths release it
+    // without modifying a row, taking a backup, or refreshing the CSV.
     if flags.dry_run || !any_ready || (!flags.continue_on_error && any_failed) {
         return finish_without_writes(flags.dry_run, prepared, json, quiet);
     }
 
-    // One snapshot for the whole batch, before BEGIN. Not once per row.
-    let backup_path = pre_write_backup(conn, paths, flags.no_backup)?;
-    conn.execute_batch("BEGIN IMMEDIATE").map_err(map_sqlite)?;
+    // If every row is independently unchanged, no earlier row can change
+    // what a later row observes. Mixed batches are evaluated in order below.
+    let all_unchanged = prepared.iter().all(|row| match row {
+        Prepared::Ready(write) => matches!(
+            mapped_would_change(conn, &write.job_id, &write.action),
+            Ok(false)
+        ),
+        Prepared::Failed { .. } => true,
+    });
+    let backup_path = if all_unchanged {
+        None
+    } else {
+        pre_write_backup(conn, paths, flags.no_backup)?
+    };
     let outcome = if flags.continue_on_error {
         apply_continuing(conn, prepared)
     } else {
@@ -1301,6 +1371,7 @@ fn run_batch(
         BatchWrite::ReadyToCommit {
             results,
             applied,
+            changed,
             primary_error,
         } => {
             if let Err(err) = conn.execute_batch("COMMIT") {
@@ -1309,7 +1380,7 @@ fn run_batch(
             }
             // One CSV refresh after commit, and only when a row was written.
             // Not inside the row loop, not after a full rollback, not on dry-run.
-            if applied > 0 {
+            if changed {
                 sync_csv_after_mutation(conn, paths);
             }
             emit_batch(
@@ -1366,6 +1437,7 @@ fn finish_without_writes(
 fn apply_all_or_nothing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
     let mut results = Vec::new();
     let mut applied = 0usize;
+    let mut changed = false;
     let mut iter = prepared.into_iter();
     while let Some(row) = iter.next() {
         let write = match row {
@@ -1384,8 +1456,10 @@ fn apply_all_or_nothing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrit
         };
         let target = write.target.clone();
         let id = write.job_id.clone();
+        let before = conn.total_changes();
         match apply_mapped(conn, &id, write.action) {
             Ok(detail) => {
+                changed |= conn.total_changes() > before;
                 applied += 1;
                 results.push(row_ok(target, &detail));
             }
@@ -1404,6 +1478,7 @@ fn apply_all_or_nothing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrit
     BatchWrite::ReadyToCommit {
         results,
         applied,
+        changed,
         primary_error: None,
     }
 }
@@ -1411,6 +1486,7 @@ fn apply_all_or_nothing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrit
 fn apply_continuing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
     let mut results = Vec::new();
     let mut applied = 0usize;
+    let mut changed = false;
     let mut primary_error = None;
     let mut iter = prepared.into_iter();
     while let Some(row) = iter.next() {
@@ -1422,8 +1498,10 @@ fn apply_continuing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
             Prepared::Ready(write) => {
                 let target = write.target.clone();
                 let id = Some(write.job_id.clone());
+                let before = conn.total_changes();
                 match apply_in_savepoint(conn, &write.job_id, write.action) {
                     Ok(detail) => {
+                        changed |= conn.total_changes() > before;
                         applied += 1;
                         results.push(row_ok(target, &detail));
                     }
@@ -1444,6 +1522,7 @@ fn apply_continuing(conn: &Connection, prepared: Vec<Prepared>) -> BatchWrite {
     BatchWrite::ReadyToCommit {
         results,
         applied,
+        changed,
         primary_error,
     }
 }
@@ -1741,6 +1820,8 @@ pub fn handle_update(
     let target = args.targets.first().ok_or_else(|| {
         AppError::from("At least one job id is required.\n  jt update <id> [<id>...]")
     })?;
+    let transaction =
+        rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     let job_id = resolve_target_job_id(conn, target)?;
 
     // Archive / unarchive do not need the notes row. `archive_job` and
@@ -1751,10 +1832,14 @@ pub fn handle_update(
         Some(get_job_by_id(conn, &job_id)?.ok_or_else(|| AppError::from("Job not found"))?)
     };
 
+    let changes_before = conn.total_changes();
     match update_input_from_args(&args, existing.as_ref())? {
         MappedUpdate::Archive => {
             let detail = archive_job(conn, &job_id)?;
-            sync_csv_after_mutation(conn, paths);
+            transaction.commit()?;
+            if conn.total_changes() > changes_before {
+                sync_csv_after_mutation(conn, paths);
+            }
             if json {
                 emit_single_update_json(&detail);
             } else if !quiet {
@@ -1764,7 +1849,10 @@ pub fn handle_update(
         }
         MappedUpdate::Unarchive => {
             let detail = unarchive_job(conn, &job_id, None)?;
-            sync_csv_after_mutation(conn, paths);
+            transaction.commit()?;
+            if conn.total_changes() > changes_before {
+                sync_csv_after_mutation(conn, paths);
+            }
             if json {
                 emit_single_update_json(&detail);
             } else if !quiet {
@@ -1774,7 +1862,10 @@ pub fn handle_update(
         }
         MappedUpdate::Fields(input) => {
             let updated = update_job(conn, &job_id, input)?;
-            sync_csv_after_mutation(conn, paths);
+            transaction.commit()?;
+            if conn.total_changes() > changes_before {
+                sync_csv_after_mutation(conn, paths);
+            }
             if json {
                 emit_single_update_json(&updated);
             } else if !quiet {
@@ -2198,12 +2289,33 @@ pub fn handle_stats(conn: &Connection, json: bool) -> AppResult<()> {
 }
 
 fn load_watch_positions(conn: &Connection, args: WatchListArgs) -> AppResult<Vec<JobListItem>> {
+    scan_watch_rows(
+        conn,
+        &args,
+        &format!("{}, c.name", job_cols(Some("j"))),
+        |row| {
+            Ok(JobListItem {
+                job: map_job(row)?,
+                company_name: row.get(JOB_COL_COUNT)?,
+            })
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! { static WATCH_CANDIDATES: Cell<usize> = const { Cell::new(0) }; }
+
+fn scan_watch_rows<T>(
+    conn: &Connection,
+    args: &WatchListArgs,
+    columns: &str,
+    map: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> AppResult<Vec<T>> {
     let mut sql = format!(
-        "SELECT {}, c.name
+        "SELECT {columns}, j.id, j.company_id, j.source, j.title, j.location, j.updated_at
          FROM jobs j INNER JOIN companies c ON j.company_id = c.id
          WHERE j.posting_state = 'active'
-           AND j.source IN ('greenhouse', 'lever', 'ashby')",
-        job_cols(Some("j"))
+           AND j.source IN ('greenhouse', 'lever', 'ashby')"
     );
     let mut values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
 
@@ -2247,54 +2359,81 @@ fn load_watch_positions(conn: &Connection, args: WatchListArgs) -> AppResult<Vec
         values.push(Box::new(bound));
     }
 
-    sql.push_str(" ORDER BY j.updated_at DESC");
-
-    let mut stmt = conn.prepare(&sql).map_err(map_sqlite)?;
-    let params_ref: Vec<&dyn rusqlite::types::ToSql> = values.iter().map(|v| v.as_ref()).collect();
-    let rows = stmt.query_map(params_ref.as_slice(), |row| {
-        Ok(JobListItem {
-            job: map_job(row)?,
-            company_name: row.get(JOB_COL_COUNT)?,
-        })
-    })?;
-
-    let mut positions = rows.collect::<Result<Vec<_>, _>>()?;
-
-    // Apply the same criteria filter as the desktop watch listing, then apply
-    // the caller's limit so truncation happens post-filter (Req 8.3).
-    retain_watch_positions_matching_criteria(conn, &mut positions)?;
-
-    if let Some(limit) = args.limit {
-        positions.truncate(limit);
+    if args.limit == Some(0) {
+        return Ok(Vec::new());
     }
-
+    let _snapshot = if conn.is_autocommit() {
+        Some(conn.unchecked_transaction()?)
+    } else {
+        None
+    };
+    let aliases = crate::filtering::resolver::load_alias_table(conn)?;
+    let mut cache = crate::filtering::resolver::CriteriaCache::new();
+    let mut cursor: Option<(String, String)> = None;
+    let mut positions = Vec::new();
+    loop {
+        let mut page_sql = sql.clone();
+        let mut bound: Vec<&dyn rusqlite::ToSql> = values.iter().map(|v| v.as_ref()).collect();
+        if let Some((updated, id)) = &cursor {
+            page_sql.push_str(" AND (j.updated_at, j.id) < (?, ?)");
+            bound.extend([updated as &dyn rusqlite::ToSql, id]);
+        }
+        page_sql.push_str(" ORDER BY j.updated_at DESC, j.id DESC LIMIT 100");
+        let mut stmt = conn.prepare(&page_sql)?;
+        let mut rows = stmt.query(bound.as_slice())?;
+        let mut count = 0;
+        let mut last = None;
+        while let Some(row) = rows.next()? {
+            count += 1;
+            #[cfg(test)]
+            WATCH_CANDIDATES.with(|n| n.set(n.get() + 1));
+            let offset = row.as_ref().column_count() - 6;
+            let id: String = row.get(offset)?;
+            let company: String = row.get(offset + 1)?;
+            let source: String = row.get(offset + 2)?;
+            let title: String = row.get(offset + 3)?;
+            let location: Option<String> = row.get(offset + 4)?;
+            let updated: String = row.get(offset + 5)?;
+            last = Some((updated, id));
+            let criteria = cache
+                .resolve(conn, &company, &source)
+                .unwrap_or_else(|_| crate::filtering::model::FilterCriteria::match_all());
+            if crate::filtering::engine::matches(
+                &criteria,
+                &aliases,
+                crate::filtering::engine::JobView {
+                    title: &title,
+                    location: location.as_deref(),
+                },
+            )
+            .included
+            {
+                positions.push(map(row)?);
+                if args.limit.is_some_and(|limit| positions.len() >= limit) {
+                    return Ok(positions);
+                }
+            }
+        }
+        if count < 100 {
+            break;
+        }
+        cursor = last;
+    }
     Ok(positions)
 }
 
 fn handle_watch_list(conn: &Connection, args: WatchListArgs, json: bool) -> AppResult<()> {
-    let full = args.full;
-    let fields = args.projection.fields.clone();
-    let compact_flag = args.projection.compact;
-    let positions = load_watch_positions(conn, args)?;
-
-    if json {
-        if full {
-            // --full restores today's nested JobListItem payload (Req 4.2).
-            print_json(&positions);
-        } else if !fields.is_empty() {
-            // Explicit --fields projection wins (Req 1.8, 4.2).
-            let projected = crate::cli::project::project_list(&positions, &fields, false, true)?;
-            print_raw_json_minified(&projected);
-        } else {
-            // Default JSON for watches is compact, with watchDisposition/source
-            // appended to the preset (Req 4.1). --compact is also accepted and
-            // produces the same payload.
-            let _ = compact_flag;
-            let projected = crate::cli::project::project_list(&positions, &[], true, true)?;
-            print_raw_json_minified(&projected);
-        }
+    if json && !args.full {
+        let projection = super::read::ReadProjection::new(&args.projection.fields, true)?;
+        let positions = scan_watch_rows(conn, &args, &projection.sql(), |row| projection.map(row))?;
+        print_raw_json_minified(&serde_json::Value::Array(positions));
     } else {
-        format_watch_positions(&positions);
+        let positions = load_watch_positions(conn, args)?;
+        if json {
+            print_json(&positions);
+        } else {
+            format_watch_positions(&positions);
+        }
     }
     Ok(())
 }
@@ -3325,5 +3464,133 @@ mod tests {
             )
             .unwrap();
         assert_eq!(reported, 0);
+    }
+
+    #[tokio::test]
+    async fn add_resolves_metadata_once_and_preserves_manual_and_fallback_titles() {
+        for manual in [None, Some("Manual title"), Some(" ")] {
+            let calls = Cell::new(0);
+            let (metadata, title) =
+                resolve_add_metadata_with("https://example.test/jobs/engineer", manual, || async {
+                    calls.set(calls.get() + 1);
+                    Ok(crate::jobs::metadata::JobMetadata {
+                        title: Some("Extracted title".into()),
+                        company_name: Some("Acme".into()),
+                        description: Some("Description".into()),
+                        ..Default::default()
+                    })
+                })
+                .await;
+            assert_eq!(calls.get(), 1);
+            assert_eq!(
+                title,
+                manual
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Extracted title")
+            );
+            let metadata = metadata.unwrap();
+            assert_eq!(metadata.company_name.as_deref(), Some("Acme"));
+            assert_eq!(metadata.description.as_deref(), Some("Description"));
+        }
+        let (metadata, title) = resolve_add_metadata_with(
+            "https://example.test/jobs/platform-engineer",
+            None,
+            || async { Err(AppError::from("injected fetch failure")) },
+        )
+        .await;
+        assert!(metadata.is_none());
+        assert_eq!(
+            title,
+            crate::util::guess_title_from_url("https://example.test/jobs/platform-engineer")
+        );
+    }
+
+    fn scan_args(limit: Option<usize>) -> WatchListArgs {
+        WatchListArgs {
+            new_only: false,
+            dismissed: false,
+            all: true,
+            provider: None,
+            company: None,
+            search: None,
+            limit,
+            updated_since: None,
+            full: false,
+            projection: crate::cli::args::ProjectionArgs {
+                fields: vec![],
+                compact: false,
+            },
+        }
+    }
+
+    #[test]
+    fn watch_scan_matches_exhaustive_filtering_and_stops_after_enough_matches() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn.execute("INSERT INTO companies(id,name,created_at,updated_at) VALUES ('scan','Scan','2020','2020')", []).unwrap();
+        for i in 0..250 {
+            let id = format!("scan-{i:03}");
+            let url = format!("https://example.test/{i}");
+            conn.execute("INSERT INTO jobs(id,company_id,title,url,canonical_url,status,posting_state,source,location,is_new_from_watch,created_at,updated_at)
+                VALUES(?1,'scan',?2,?3,?3,'wishlist','active','greenhouse','Remote',1,'2020','2020')",
+                params![id, if i % 100 == 1 { "Keep engineer" } else { "Other engineer" }, url]).unwrap();
+        }
+        WATCH_CANDIDATES.with(|n| n.set(0));
+        assert_eq!(
+            load_watch_positions(&conn, scan_args(Some(1)))
+                .unwrap()
+                .len(),
+            1
+        );
+        WATCH_CANDIDATES.with(|n| assert!(n.get() <= 100));
+        let mut criteria = crate::filtering::model::FilterCriteria::match_all();
+        criteria.title.include = vec!["Keep".into()];
+        crate::filtering::resolver::set_global_criteria(&conn, &criteria).unwrap();
+        // Independent exhaustive oracle, including criteria excluded candidates.
+        let mut stmt = conn.prepare(&format!("SELECT {}, c.name FROM jobs j JOIN companies c ON j.company_id=c.id ORDER BY j.updated_at DESC,j.id DESC", job_cols(Some("j")))).unwrap();
+        let mut expected = stmt
+            .query_map([], |row| {
+                Ok(JobListItem {
+                    job: map_job(row)?,
+                    company_name: row.get(JOB_COL_COUNT)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        crate::jobs::service::retain_watch_positions_matching_criteria(&conn, &mut expected)
+            .unwrap();
+        assert_eq!(expected.len(), 3);
+        for limit in [Some(0), Some(1), Some(2), Some(100), None] {
+            WATCH_CANDIDATES.with(|n| n.set(0));
+            let actual = load_watch_positions(&conn, scan_args(limit)).unwrap();
+            let expected_ids: Vec<_> = expected
+                .iter()
+                .take(limit.unwrap_or(usize::MAX))
+                .map(|j| &j.job.id)
+                .collect();
+            assert_eq!(
+                actual.iter().map(|j| &j.job.id).collect::<Vec<_>>(),
+                expected_ids
+            );
+            if limit == Some(0) {
+                WATCH_CANDIDATES.with(|n| assert_eq!(n.get(), 0));
+            }
+            let projection = super::super::read::ReadProjection::new(&[], true).unwrap();
+            let projected = scan_watch_rows(&conn, &scan_args(limit), &projection.sql(), |row| {
+                projection.map(row)
+            })
+            .unwrap();
+            assert_eq!(
+                serde_json::Value::Array(projected),
+                crate::cli::project::project_list(&actual, &[], true, true).unwrap()
+            );
+        }
+        let mut none = scan_args(None);
+        none.updated_since = Some("2099-01-01".into());
+        assert!(load_watch_positions(&conn, none).unwrap().is_empty());
+        let mut invalid = scan_args(Some(0));
+        invalid.updated_since = Some("bad-date".into());
+        assert!(load_watch_positions(&conn, invalid).is_err());
     }
 }

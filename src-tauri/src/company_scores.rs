@@ -778,6 +778,88 @@ fn write_in_savepoint(
     normalized: NormalizedInput,
 ) -> AppResult<ScoreWriteResult> {
     let current = read_company_scores(conn, company_id)?;
+    let (company_plan, employment_plan) = score_plans(&current, input, &normalized)?;
+
+    let mut warnings = normalized.warnings;
+    if company_plan.metadata_discarded {
+        warnings.push(
+            "Discarded company stability rationale/citations because the imported score is null"
+                .into(),
+        );
+    }
+    if employment_plan.metadata_discarded {
+        warnings.push(
+            "Discarded employment stability rationale/citations because the imported score is null"
+                .into(),
+        );
+    }
+    let score_timestamp = if company_plan.value_changed || employment_plan.value_changed {
+        Some(
+            normalized
+                .scored_at_override
+                .clone()
+                .unwrap_or_else(now_iso),
+        )
+    } else {
+        None
+    };
+    let changed = company_plan.value_changed
+        || employment_plan.value_changed
+        || company_plan.metadata_changed
+        || employment_plan.metadata_changed;
+    apply_company_changes(
+        conn,
+        company_id,
+        input,
+        &company_plan,
+        &employment_plan,
+        score_timestamp.as_deref(),
+    )?;
+    if company_plan.carried {
+        conn.execute(
+            "UPDATE jobs SET company_stability = ?1 WHERE company_id = ?2 AND company_stability IS NOT ?1",
+            params![company_plan.resulting_value, company_id],
+        ).map_err(map_sqlite)?;
+    }
+    Ok(ScoreWriteResult {
+        scores: read_company_scores(conn, company_id)?,
+        changed,
+        warnings,
+    })
+}
+
+/// Read-only preview using the same normalized plans as persistence. A stale
+/// compatibility cache still requires a write even if the company is unchanged.
+pub(crate) fn would_change(
+    conn: &Connection,
+    company_id: &str,
+    input: &ScoreWriteInput,
+) -> AppResult<bool> {
+    validate_input(input)?;
+    let normalized = normalize_input(input)?;
+    let current = read_company_scores(conn, company_id)?;
+    let (company, employment) = score_plans(&current, input, &normalized)?;
+    if company.value_changed
+        || employment.value_changed
+        || company.metadata_changed
+        || employment.metadata_changed
+    {
+        return Ok(true);
+    }
+    if company.carried {
+        return Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE company_id = ?1 AND company_stability IS NOT ?2)",
+            params![company_id, company.resulting_value], |row| row.get(0),
+        )?);
+    }
+    Ok(false)
+}
+
+fn score_plans(
+    current: &CompanyScores,
+    input: &ScoreWriteInput,
+    normalized: &NormalizedInput,
+) -> AppResult<(ScorePlan, ScorePlan)> {
     let current_company = stored_score_from_values(
         current.company_stability,
         current.company_stability_rationale.clone(),
@@ -797,73 +879,20 @@ fn write_in_savepoint(
         "Company stability",
         &input.company_stability,
         current_company,
-        normalized.company_rationale,
-        normalized.company_citations,
+        normalized.company_rationale.clone(),
+        normalized.company_citations.clone(),
         input.source,
     )?;
     let employment_plan = build_score_plan(
         "Employment stability",
         &input.employment_stability,
         current_employment,
-        normalized.employment_rationale,
-        normalized.employment_citations,
+        normalized.employment_rationale.clone(),
+        normalized.employment_citations.clone(),
         input.source,
     )?;
 
-    let mut warnings = normalized.warnings;
-    if company_plan.metadata_discarded {
-        warnings.push(
-            "Discarded company stability rationale/citations because the imported score is null"
-                .to_string(),
-        );
-    }
-    if employment_plan.metadata_discarded {
-        warnings.push(
-            "Discarded employment stability rationale/citations because the imported score is null"
-                .to_string(),
-        );
-    }
-
-    let score_timestamp = if company_plan.value_changed || employment_plan.value_changed {
-        Some(
-            normalized
-                .scored_at_override
-                .clone()
-                .unwrap_or_else(now_iso),
-        )
-    } else {
-        None
-    };
-
-    let changed = company_plan.value_changed
-        || employment_plan.value_changed
-        || company_plan.metadata_changed
-        || employment_plan.metadata_changed;
-    apply_company_changes(
-        conn,
-        company_id,
-        input,
-        &company_plan,
-        &employment_plan,
-        score_timestamp.as_deref(),
-    )?;
-
-    // A carried company score always rewrites the compatibility cache, even
-    // when the value equals the stored value or only metadata changed.
-    if company_plan.carried {
-        conn.execute(
-            "UPDATE jobs SET company_stability = ?1 WHERE company_id = ?2",
-            params![company_plan.resulting_value, company_id],
-        )
-        .map_err(map_sqlite)?;
-    }
-
-    let scores = read_company_scores(conn, company_id)?;
-    Ok(ScoreWriteResult {
-        scores,
-        changed,
-        warnings,
-    })
+    Ok((company_plan, employment_plan))
 }
 
 fn stored_score_from_values(

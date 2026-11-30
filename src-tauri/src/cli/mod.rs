@@ -4,7 +4,10 @@ pub mod handlers;
 pub mod importer;
 pub mod maintenance;
 pub mod output;
+#[cfg(test)]
+mod performance_tests;
 pub mod project;
+pub(crate) mod read;
 
 use std::io::IsTerminal;
 
@@ -105,6 +108,31 @@ fn open_cli_readonly_connection(paths: &DataPaths) -> AppResult<Connection> {
     Ok(conn)
 }
 
+fn open_cli_read_connection(paths: &DataPaths, json: bool, quiet: bool) -> AppResult<Connection> {
+    let current = if paths.db_path.is_file() {
+        let conn = open_cli_readonly_connection(paths)?;
+        crate::db::schema_is_current(&conn)?
+    } else {
+        false
+    };
+    if !current {
+        drop(open_cli_connection(paths)?);
+    }
+    let conn = open_cli_readonly_connection(paths)?;
+    if !json && !quiet {
+        let pending: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM company_stability_backfill_conflicts WHERE reported = 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        if pending {
+            let writer = open_cli_connection(paths)?;
+            handlers::report_unreported_backfill_conflicts(&writer)?;
+        }
+    }
+    Ok(conn)
+}
+
 pub(crate) fn open_cli_connection_for_command(
     paths: &DataPaths,
     json: bool,
@@ -184,11 +212,11 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
 
     match command {
         Commands::List(args) => {
-            let conn = open_cli_connection_for_command(&paths, json, quiet)?;
+            let conn = open_cli_read_connection(&paths, json, quiet)?;
             handlers::handle_list(&conn, &paths, args, json)?;
         }
         Commands::Get(args) => {
-            let conn = open_cli_connection_for_command(&paths, json, quiet)?;
+            let conn = open_cli_read_connection(&paths, json, quiet)?;
             handlers::handle_get(&conn, args, json)?;
         }
         Commands::Exists(args) => {
@@ -225,11 +253,16 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
             handlers::handle_description(&conn, &paths, args, json, quiet)?;
         }
         Commands::Stats(_) => {
-            let conn = open_cli_connection_for_command(&paths, json, quiet)?;
+            let conn = open_cli_read_connection(&paths, json, quiet)?;
             handlers::handle_stats(&conn, json)?;
         }
         Commands::Watches(args) => {
-            let mut conn = open_cli_connection_for_command(&paths, json, quiet)?;
+            let reading = matches!(args.command, None | Some(args::WatchCommands::List(_)));
+            let mut conn = if reading {
+                open_cli_read_connection(&paths, json, quiet)?
+            } else {
+                open_cli_connection_for_command(&paths, json, quiet)?
+            };
             handlers::handle_watches(&mut conn, &paths, args.command, json, quiet).await?;
         }
         Commands::Sync(_) => {

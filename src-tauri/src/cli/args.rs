@@ -133,8 +133,8 @@ jt exists --stdin --json"
         name = "update",
         about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite",
         long_about = "Update a job's status, notes, description, applied date, appeal, application ease, company stability, or favorite.\n\n\
-One target keeps today's single-job update (same output, one CSV refresh, no pre-write backup). Repeat the target to apply the same flags to every job in one transaction and one CSV rewrite.\n\n\
---dry-run, --continue-on-error, and --no-backup apply only when two or more targets are given (or to `jt apply`). Unless --dry-run or --no-backup, a batch copies the full database once before writing (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept).\n\n\
+One target keeps the same output and takes no pre-write backup; CSV refreshes only when data changes. Repeat the target to apply the same flags to every job in one transaction and one CSV rewrite.\n\n\
+--dry-run, --continue-on-error, and --no-backup apply only when two or more targets are given (or to `jt apply`). Unless --dry-run or --no-backup, a batch containing changes copies the full database once before writing (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept). Unchanged rows preserve timestamps and history; fully unchanged batches skip backups and CSV exports. Successful unchanged rows still count as applied.\n\n\
 This command does not delete jobs. Setting status to closed keeps the job. Permanent deletion is `jt delete <id> [<id>...] --yes`. Favorite is unchanged unless --favorite or --unfavorite is explicit."
     )]
     Update(UpdateArgs),
@@ -143,7 +143,7 @@ This command does not delete jobs. Setting status to closed keeps the job. Perma
         name = "apply",
         about = "Apply per-job updates from a JSONL file (one transaction, one CSV refresh; never deletes)",
         long_about = "Apply per-job updates from a JSONL file (--file PATH, or --file - for stdin).\n\n\
-Rows share one transaction and one CSV rewrite. Unless --dry-run or --no-backup, the command copies the full database once before writing (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept). --dry-run plans without writing. --continue-on-error commits the rows that succeed.\n\n\
+Rows share one transaction and one CSV rewrite. Unless --dry-run or --no-backup, the command copies the full database once before writing when changes are needed (about 117 MB before `jt maintenance prune` history-retention shrinks it; only the newest CLI backup is kept). --dry-run plans without writing. --continue-on-error commits the rows that succeed. Fully unchanged batches skip backups and CSV exports; successful unchanged rows still count as applied.\n\n\
 jt apply cannot delete jobs. A delete key is a row error. Permanent deletion is only `jt delete <id> [<id>...] --yes`. An omitted favorite key does not change is_favorite."
     )]
     Apply(ApplyArgs),

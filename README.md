@@ -136,6 +136,14 @@ npm run test:desktop     # Desktop Vitest suite
 npm run desktop:build    # Vite UI typecheck + build
 ```
 
+Report CLI performance separately from correctness tests. The macOS harness uses identical temporary databases with 5,000 jobs, 8 KB descriptions, 6,000 events on one job, and 100 MiB of retained history. It runs three warmups and 30 measured repetitions, reporting median/p95 latency, output bytes, and peak RSS. Both executables must be release builds; it never uses the live database or network.
+
+```bash
+python3 scripts/benchmark-cli.py --baseline /path/to/before/job-tracker \
+  --candidate src-tauri/target/release/job-tracker --output /tmp/jt-cli-benchmark.json
+cargo test --manifest-path src-tauri/Cargo.toml --lib cli_projection_and_large_history -- --ignored --nocapture
+```
+
 ## Scripts
 
 | Command | Purpose |
@@ -196,7 +204,7 @@ jt update <job_id> --status applied --applied-at today --json
 jt note <job_id> "Recruiter phone screen scheduled for Friday" --json
 
 # Same flags on several jobs: one transaction, one CSV rewrite, and one pre-write
-# copy of the full database (about 117 MB) unless --no-backup; only the newest
+# copy of the full database when changes are needed unless --no-backup; only the newest
 # such backup is kept in <data_dir>/backups/. One-target
 # `jt update` is unchanged (same output, no batch backup). This does not
 # favorite a job and cannot delete. --dry-run writes nothing.
@@ -231,6 +239,8 @@ jt watches list --new-only --json
 jt watches save <job_id>
 jt watches dismiss <job_id>
 ```
+
+Unchanged `jt update` / `jt apply` rows preserve timestamps and history. An entirely unchanged batch skips its backup and CSV export; a mixed batch keeps one full pre-write backup and one CSV export. Successful unchanged rows remain included in the existing `applied` count, and an unchanged batch returns `backupPath: null`. Compact and field-selected reads fetch only requested columns; current-schema CLI reads no longer run migrations on every invocation.
 
 ### Data directory for CLI vs GUI
 
