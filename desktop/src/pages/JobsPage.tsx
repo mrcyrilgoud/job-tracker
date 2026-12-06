@@ -1,21 +1,6 @@
-import { formatDistanceToNow } from "date-fns";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import { APPEAL_SCALE_LABEL, AppealSelect } from "@/components/AppealSelect";
-import {
-  APPLICATION_EASE_SCALE_LABEL,
-  ApplicationEaseSelect,
-} from "@/components/ApplicationEaseSelect";
-import {
-  COMPANY_STABILITY_SCALE_LABEL,
-  CompanyStabilitySelect,
-} from "@/components/CompanyStabilitySelect";
-import {
-  EMPLOYMENT_STABILITY_SCALE_LABEL,
-  EmploymentStabilitySelect,
-} from "@/components/EmploymentStabilitySelect";
-import { FavoriteButton } from "@/components/FavoriteButton";
 import {
   ArchiveIcon,
   BriefcaseIcon,
@@ -28,9 +13,8 @@ import {
   TrophyIcon,
 } from "@/components/icons";
 import { CompaniesSidebar, type CompaniesLoadStatus } from "@/components/CompaniesSidebar";
-import { JobsBoardView } from "@/components/JobsBoardView";
+import { JobResults } from "@/components/JobResults";
 import { SidebarLink } from "@/components/SidebarLink";
-import { StatusQuickChange } from "@/components/StatusQuickChange";
 import { api } from "@/lib/api";
 import {
   DEFAULT_APPLIED_SORT,
@@ -69,13 +53,7 @@ import {
   type WeeklyActivity,
 } from "@/lib/schema";
 import { useRunMonitorActions } from "@/lib/RunMonitorContext";
-import {
-  jobSourceLabel,
-  jobStatusPresentation,
-  postingStateMatters,
-  postingStatePresentation,
-  toneClasses,
-} from "@/lib/ui";
+import { jobStatusPresentation } from "@/lib/ui";
 
 const SEARCH_DEBOUNCE_MS = 250;
 const SUGGESTION_MIN_LENGTH = 3;
@@ -96,6 +74,20 @@ type StatusMutation = {
   pending: boolean;
   error?: string;
 };
+
+function writeSortToParams(params: URLSearchParams, spec: JobListSort, appliedTab: boolean) {
+  params.delete("sort");
+  params.delete("appliedSort");
+  params.delete("appliedOrder");
+  const defaultSpec = appliedTab ? DEFAULT_APPLIED_SORT : DEFAULT_JOB_LIST_SORT;
+  if (spec.field === defaultSpec.field && spec.direction === defaultSpec.direction) {
+    params.delete("sortBy");
+    params.delete("sortOrder");
+  } else {
+    params.set("sortBy", spec.field);
+    params.set("sortOrder", spec.direction);
+  }
+}
 
 export function JobsPage() {
   const navigate = useNavigate();
@@ -165,7 +157,15 @@ export function JobsPage() {
   const [filterError, setFilterError] = useState<string | null>(null);
   const [droppedNoticeDismissed, setDroppedNoticeDismissed] = useState(false);
   const [liveSearch, setLiveSearch] = useState(search ?? "");
-  const [appliedSearch, setAppliedSearch] = useState(search ?? "");
+  const [appliedSearch, setAppliedSearch] = useState(search?.trim() ?? "");
+  // Adopt search from navigation before issuing a request for the new scope.
+  const searchScope = JSON.stringify([search, status, companyId, isFavoriteFilter, isArchivedFilter]);
+  const [previousSearchScope, setPreviousSearchScope] = useState(searchScope);
+  if (searchScope !== previousSearchScope) {
+    setPreviousSearchScope(searchScope);
+    setLiveSearch(search ?? "");
+    setAppliedSearch(search?.trim() ?? "");
+  }
   const [searchMenuOpen, setSearchMenuOpen] = useState(false);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [activeSuggestionIndex, setActiveSuggestionIndex] = useState(-1);
@@ -190,9 +190,6 @@ export function JobsPage() {
   const loadSequenceRef = useRef(0);
   const companiesLoadedRef = useRef(false);
   const selectAllSequenceRef = useRef(0);
-  const appliedSearchRef = useRef(appliedSearch);
-  appliedSearchRef.current = appliedSearch;
-  const activeRequestKeyRef = useRef("");
   const statusRequestSequenceRef = useRef(0);
   const statusRequestByJobRef = useRef(new Map<string, number>());
   const statusOverridesRef = useRef(new Map<string, { requestId: number; status: JobStatus }>());
@@ -228,12 +225,10 @@ export function JobsPage() {
       };
     } | null;
   }>({ running: false, activeKey: null, activeSequence: null, pending: null });
-  const lastPageFiltersKeyRef = useRef("");
   const { onRunSettled, reportRefreshFailed } = useRunMonitorActions();
 
   useEffect(() => {
     setFilterDraft(filterDraftFromUrl(search ?? null, postingState ?? null, salaryMinParam, salaryMaxParam, searchParams));
-    setLiveSearch(search ?? "");
     setFilterError(null);
   }, [postingState, search, salaryMinParam, salaryMaxParam, searchParams]);
 
@@ -308,8 +303,9 @@ export function JobsPage() {
     sort,
     sortSpec,
   });
-  activeRequestKeyRef.current = requestKeyFor(appliedSearch);
-  const selectionReady = isArchivedFilter && loadedRequestKey === activeRequestKeyRef.current;
+  const activeRequestKey = requestKeyFor(appliedSearch);
+  const activeRequestKeyRef = useRef(activeRequestKey);
+  const selectionReady = isArchivedFilter && loadedRequestKey === activeRequestKey;
   const selectedCount = selectedJobIds.size;
   const allMatchingSelected = Boolean(
     matchingJobIds?.length && matchingJobIds.every((id) => selectedJobIds.has(id)),
@@ -430,9 +426,13 @@ export function JobsPage() {
     loadJobs(appliedSearch, true, false, nextCursor);
   }, [nextCursor, loadingMore, loading, loadJobs, appliedSearch]);
 
-  const load = useCallback(async (opts?: { quiet?: boolean }) => {
-    const searchText = appliedSearchRef.current;
-    loadJobs(searchText, opts?.quiet ?? false, true);
+  const currentQuery = useRef({ loadJobs, appliedSearch });
+  useLayoutEffect(() => {
+    activeRequestKeyRef.current = activeRequestKey;
+    currentQuery.current = { loadJobs, appliedSearch };
+  }, [activeRequestKey, loadJobs, appliedSearch]);
+
+  const loadDashboardAndCompanies = useCallback(async (opts?: { quiet?: boolean }) => {
     // Settle independently so a companies failure is reported in the sidebar
     // and a dashboard failure keeps its existing error/refresh-failed handling.
     const [dashboardResult, companiesResult] = await Promise.allSettled([
@@ -458,23 +458,27 @@ export function JobsPage() {
       setError(message);
       if (opts?.quiet) reportRefreshFailed(message);
     }
-  }, [loadJobs, reportRefreshFailed]);
+  }, [reportRefreshFailed]);
+
+  const load = useCallback(async (opts?: { quiet?: boolean }) => {
+    const query = currentQuery.current;
+    query.loadJobs(query.appliedSearch, opts?.quiet ?? false, true);
+    await loadDashboardAndCompanies(opts);
+  }, [loadDashboardAndCompanies]);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    const query = currentQuery.current;
+    query.loadJobs(query.appliedSearch, false);
+  }, [activeRequestKey]);
 
+  // Pipeline counts and company summaries are shared by every sort and filter.
   useEffect(() => {
-    if (lastPageFiltersKeyRef.current !== filtersKey) {
-      lastPageFiltersKeyRef.current = filtersKey;
-      return;
-    }
-    loadJobs(appliedSearch, true);
-  }, [appliedSearch, loadJobs, filtersKey]);
+    void loadDashboardAndCompanies();
+  }, [loadDashboardAndCompanies]);
 
   useEffect(() => {
     selectAllSequenceRef.current += 1;
-    setSelectedJobIds(new Set());
+    setSelectedJobIds((previous) => previous.size > 0 ? new Set() : previous);
     setMatchingJobIds(null);
     setSelectingAll(false);
   }, [selectionScopeKey]);
@@ -876,21 +880,7 @@ export function JobsPage() {
     setSearchParams(next);
   }
 
-  function writeSortToParams(params: URLSearchParams, spec: JobListSort, appliedTab: boolean) {
-    params.delete("sort");
-    params.delete("appliedSort");
-    params.delete("appliedOrder");
-    const defaultSpec = appliedTab ? DEFAULT_APPLIED_SORT : DEFAULT_JOB_LIST_SORT;
-    if (spec.field === defaultSpec.field && spec.direction === defaultSpec.direction) {
-      params.delete("sortBy");
-      params.delete("sortOrder");
-    } else {
-      params.set("sortBy", spec.field);
-      params.set("sortOrder", spec.direction);
-    }
-  }
-
-  function withCurrentSort(to: string) {
+  const withCurrentSort = useCallback((to: string) => {
     const [pathname, query = ""] = to.split("?", 2);
     const next = new URLSearchParams(query);
     const targetAppliedTab = next.get("status") === "applied";
@@ -905,7 +895,12 @@ export function JobsPage() {
     writeSortToParams(next, targetSpec, targetAppliedTab);
     const serialized = next.toString();
     return serialized ? `${pathname}?${serialized}` : pathname;
-  }
+  }, [requestedSort, searchParams, sortSpec]);
+
+  const hrefForCompany = useCallback(
+    (id: string) => withCurrentSort(`/?companyId=${id}`),
+    [withCurrentSort],
+  );
 
   const activeStatus = jobStatuses.find((value) => value === status);
   const heading = isFavoriteFilter
@@ -1015,6 +1010,8 @@ export function JobsPage() {
     encodeMinEmploymentStabilityToUrl(next, filterDraft.minEmploymentStability === "" ? undefined : Number(filterDraft.minEmploymentStability));
     if (viewMode) next.set("view", viewMode);
     writeSortToParams(next, sortSpec, isAppliedTab);
+    setLiveSearch(nextSearch);
+    setAppliedSearch(nextSearch);
     setSearchParams(next);
     if (filterPopoverOpen) {
       setFilterPopoverOpen(false);
@@ -1026,10 +1023,29 @@ export function JobsPage() {
   const normalizedLiveSearch = liveSearch.trim();
   const suggestionsReady = normalizedLiveSearch.length >= SUGGESTION_MIN_LENGTH
     && normalizedLiveSearch === appliedSearch
-    && loadedRequestKey === activeRequestKeyRef.current;
+    && loadedRequestKey === activeRequestKey;
   const suggestionMenuExpanded = searchMenuOpen && suggestionsReady;
   const suggestions = suggestionsReady ? jobs.slice(0, MAX_SEARCH_SUGGESTIONS) : [];
 
+  // Card handlers need the latest query and rows, even when the cards themselves can be reused.
+  const actions = {
+    handleToggleFavorite,
+    handleUpdateStatus,
+    handleToggleArchive,
+    requestDeleteJob,
+    toggleJobSelection,
+    retryStatus,
+    handleSetAppeal,
+    handleSetApplicationEase,
+    handleSetCompanyStability,
+    handleSetEmploymentStability,
+  };
+  const jobActions = useRef(actions);
+  useLayoutEffect(() => {
+    jobActions.current = actions;
+  });
+
+  const selectionDisabled = !selectionReady || bulkAction !== null || deleting;
   return (
     <>
       <div className="grid gap-8 lg:grid-cols-[240px_1fr]">
@@ -1080,7 +1096,7 @@ export function JobsPage() {
               rows={companyRows}
               load={companiesLoad}
               activeCompanyId={companyId}
-              hrefForCompany={(id) => withCurrentSort(`/?companyId=${id}`)}
+              hrefForCompany={hrefForCompany}
             />
           </section>
         </aside>
@@ -1724,224 +1740,17 @@ export function JobsPage() {
                 </>
               )}
             </div>
-          ) : viewMode === "board" ? (
-            <JobsBoardView
-              jobs={jobs}
-              onToggleFavorite={handleToggleFavorite}
-              onUpdateStatus={handleUpdateStatus}
-              onToggleArchive={handleToggleArchive}
-              onDeleteJob={requestDeleteJob}
-              selection={isArchivedFilter ? {
-                selectedIds: selectedJobIds,
-                disabled: !selectionReady || bulkAction !== null || deleting,
-                onToggle: toggleJobSelection,
-              } : undefined}
-              isPendingFavorite={(id) => togglingFavId === id}
-              isPendingStatus={(id) => statusMutations[id]?.pending ?? false}
-              statusError={(id) => statusMutations[id]?.error}
-              onRetryStatus={retryStatus}
-            />
           ) : (
-            <ul className="space-y-3">
-              {jobs.map(({ job, companyName }) => {
-                const postingInfo = postingStateMatters(job.status)
-                      ? postingStatePresentation(job.postingState, job.lastCheckedAt)
-                  : null;
-                const source = jobSourceLabel(job.source);
-                const selected = selectedJobIds.has(job.id);
-                return (
-                  <li
-                    key={job.id}
-                    className={`archived-selection-row relative ${selected ? "is-selected" : ""}`}
-                  >
-                    <Link
-                      to={`/jobs/${job.id}`}
-                      className={`card group block p-5 hover:shadow-[var(--shadow-md)] ${
-                        isArchivedFilter ? "archived-job-card pl-12" : ""
-                      } ${selected ? "is-selected" : ""}`}
-                    >
-                      <div className="flex min-w-0 flex-col gap-3">
-                        <div className="min-w-0 space-y-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            {job.status !== "archived" ? (
-                              <StatusQuickChange
-                                currentStatus={job.status}
-                                pending={statusMutations[job.id]?.pending ?? false}
-                                error={statusMutations[job.id]?.error}
-                                onRetry={() => retryStatus(job.id)}
-                                onStatusChange={(nextStatus) => handleUpdateStatus(job.id, nextStatus)}
-                              />
-                            ) : (
-                              <span className="pill bg-[var(--stone-soft)] text-[var(--stone-ink)]">Archived</span>
-                            )}
-                            {postingInfo ? (
-                              <span className={`pill ${toneClasses[postingInfo.tone]}`}>
-                                <span className="pill-dot" />
-                                {postingInfo.label}
-                              </span>
-                            ) : null}
-                            {job.isNewFromWatch ? (
-                              <span className="pill bg-[var(--accent-soft)] text-[var(--accent-ink)]">
-                                New
-                              </span>
-                            ) : null}
-                          </div>
-                          <p className="break-words font-display text-lg font-medium leading-snug">{job.title}</p>
-                          <p className="text-sm text-[var(--muted)]">
-                            {companyName}
-                            {job.appliedAt
-                              ? ` · Applied ${formatDistanceToNow(new Date(job.appliedAt), {
-                                  addSuffix: true,
-                                })}`
-                              : ""}
-                          </p>
-                          {source ? <p className="text-xs text-[var(--faint)]">{source}</p> : null}
-                        </div>
-                        <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
-                          <div
-                            className="flex items-center gap-1.5"
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                            }}
-                          >
-                            <label
-                              htmlFor={`appeal-${job.id}`}
-                              className="text-xs text-[var(--faint)]"
-                              title={APPEAL_SCALE_LABEL}
-                            >
-                              Appeal
-                            </label>
-                            <AppealSelect
-                              id={`appeal-${job.id}`}
-                              value={job.appeal}
-                              compact
-                              onChange={(appeal) => void handleSetAppeal(job.id, appeal)}
-                            />
-                          </div>
-                          <div
-                            className="flex items-center gap-1.5"
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                            }}
-                          >
-                            <label
-                              htmlFor={`application-ease-${job.id}`}
-                              className="text-xs text-[var(--faint)]"
-                              title={APPLICATION_EASE_SCALE_LABEL}
-                            >
-                              Ease
-                            </label>
-                            <ApplicationEaseSelect
-                              id={`application-ease-${job.id}`}
-                              value={job.applicationEase}
-                              compact
-                              onChange={(applicationEase) =>
-                                void handleSetApplicationEase(job.id, applicationEase)
-                              }
-                            />
-                          </div>
-                          <div
-                            className="flex items-center gap-1.5"
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                            }}
-                          >
-                            <label
-                              htmlFor={`stability-${job.id}`}
-                              className="text-xs text-[var(--faint)]"
-                              title={COMPANY_STABILITY_SCALE_LABEL}
-                            >
-                              Company
-                            </label>
-                            <CompanyStabilitySelect
-                              id={`stability-${job.id}`}
-                              value={job.companyStability}
-                              compact
-                              onChange={(companyStability) =>
-                                void handleSetCompanyStability(job.id, companyStability)
-                              }
-                            />
-                          </div>
-                          <div
-                            className="flex items-center gap-1.5"
-                            onMouseDown={(event) => event.stopPropagation()}
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                            }}
-                          >
-                            <label
-                              htmlFor={`employment-stability-${job.id}`}
-                              className="text-xs text-[var(--faint)]"
-                              title={EMPLOYMENT_STABILITY_SCALE_LABEL}
-                            >
-                              Employment
-                            </label>
-                            <EmploymentStabilitySelect
-                              id={`employment-stability-${job.id}`}
-                              value={job.employmentStability}
-                              compact
-                              onChange={(employmentStability) =>
-                                void handleSetEmploymentStability(job.id, employmentStability)
-                              }
-                            />
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              void handleToggleArchive(job.id, job.status);
-                            }}
-                            className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--accent)] transition-colors"
-                            title={job.status === "archived" ? "Restore to active" : "Archive role"}
-                          >
-                            <ArchiveIcon size={16} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              requestDeleteJob({ id: job.id, title: job.title, companyName });
-                            }}
-                            className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition-colors"
-                            title="Delete role"
-                          >
-                            <TrashIcon size={16} />
-                          </button>
-                          <FavoriteButton
-                            isFavorite={job.isFavorite}
-                            onToggle={() => handleToggleFavorite(job.id)}
-                            disabled={togglingFavId === job.id}
-                          />
-                          <p className="text-xs text-[var(--faint)] ml-1">
-                            Updated{" "}
-                            {formatDistanceToNow(new Date(job.updatedAt), { addSuffix: true })}
-                          </p>
-                        </div>
-                      </div>
-                    </Link>
-                    {isArchivedFilter ? (
-                      <input
-                        type="checkbox"
-                        checked={selected}
-                        disabled={!selectionReady || bulkAction !== null || deleting}
-                        onChange={() => toggleJobSelection(job.id)}
-                        aria-label={`Select ${job.title} at ${companyName}`}
-                        className="archived-selection-checkbox absolute left-5 top-6 z-10 h-4 w-4 cursor-pointer accent-[var(--accent)] disabled:cursor-wait"
-                      />
-                    ) : null}
-                  </li>
-                );
-              })}
-            </ul>
+            <JobResults
+              jobs={jobs}
+              viewMode={viewMode}
+              isArchivedFilter={isArchivedFilter}
+              selectedJobIds={selectedJobIds}
+              selectionDisabled={selectionDisabled}
+              togglingFavId={togglingFavId}
+              statusChanges={statusMutations}
+              jobActions={jobActions}
+            />
           )}
           {nextCursor ? (
             <div className="flex justify-center pt-2">

@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CheckIcon, FunnelIcon, SortIcon } from "./icons";
 import { SidebarLink } from "./SidebarLink";
 import {
@@ -59,7 +59,12 @@ function safeLocalStorage(): Storage | undefined {
  * refined-count line, and empty states. Sort and filters persist in localStorage;
  * search text stays in memory only.
  */
-export function CompaniesSidebar({ rows, load, activeCompanyId, hrefForCompany }: CompaniesSidebarProps) {
+export const CompaniesSidebar = memo(function CompaniesSidebar({
+  rows,
+  load,
+  activeCompanyId,
+  hrefForCompany,
+}: CompaniesSidebarProps) {
   const [search, setSearch] = useState("");
   // Lazy init so the first render already uses the restored view state (no flash of default order).
   const [view, setView] = useState<CompanyViewState>(() => loadCompanyViewState(safeLocalStorage()));
@@ -379,4 +384,4 @@ export function CompaniesSidebar({ rows, load, activeCompanyId, hrefForCompany }
       </div>
     </>
   );
-}
+});

@@ -16,8 +16,13 @@ const apiMocks = vi.hoisted(() => ({
   unarchiveJobs: vi.fn(),
   reportRefreshFailed: vi.fn(),
   onRunSettled: vi.fn(() => () => {}),
+  formatDistanceToNow: vi.fn(() => "just now"),
 }));
 
+vi.mock("date-fns", async (importOriginal) => ({
+  ...await importOriginal<typeof import("date-fns")>(),
+  formatDistanceToNow: apiMocks.formatDistanceToNow,
+}));
 vi.mock("@/lib/api", () => ({ api: apiMocks }));
 vi.mock("@/lib/RunMonitorContext", () => ({
   useRunMonitorActions: () => ({ onRunSettled: apiMocks.onRunSettled, reportRefreshFailed: apiMocks.reportRefreshFailed }),
@@ -249,6 +254,48 @@ describe("JobsPage live search suggestions", () => {
     );
     expect(fetchedWatchRoles).toBe(false);
     expect(host.textContent).not.toContain("new roles from your watches");
+  });
+
+  it("queries only the jobs page when sorting or filtering, and keeps results on view changes", async () => {
+    await mount();
+    const initialPageCalls = apiMocks.listJobsPage.mock.calls.length;
+    const initialDashboardCalls = apiMocks.getJobsDashboard.mock.calls.length;
+    const initialCompanyCalls = apiMocks.listCompanies.mock.calls.length;
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('button[title="Board view"]')!.click();
+    });
+    expect(apiMocks.listJobsPage).toHaveBeenCalledTimes(initialPageCalls);
+
+    await act(async () => {
+      selectValue(host.querySelector<HTMLSelectElement>('select[aria-label="Sort by"]')!, "companyName");
+    });
+    expect(apiMocks.listJobsPage).toHaveBeenCalledTimes(initialPageCalls + 1);
+
+    await act(async () => {
+      [...host.querySelectorAll<HTMLAnchorElement>("a")]
+        .find((link) => link.textContent?.trim().startsWith("Applied"))!.click();
+    });
+    expect(apiMocks.listJobsPage).toHaveBeenCalledTimes(initialPageCalls + 2);
+    expect(apiMocks.listJobsPage.mock.calls.at(-1)?.[0]?.status).toBe("applied");
+    expect(apiMocks.getJobsDashboard).toHaveBeenCalledTimes(initialDashboardCalls);
+    expect(apiMocks.listCompanies).toHaveBeenCalledTimes(initialCompanyCalls);
+  });
+
+  it("keeps loaded list cards out of the search input render", async () => {
+    const jobs = Array.from({ length: 100 }, (_, index) => makeJob(`role-${index}`, `Role ${index}`));
+    apiMocks.listJobsPage.mockResolvedValue({ jobs, totalCount: jobs.length, nextCursor: null });
+    await mount();
+    expect(host.querySelectorAll('a[href^="/jobs/role-"]')).toHaveLength(100);
+    apiMocks.formatDistanceToNow.mockClear();
+
+    const input = host.querySelector<HTMLInputElement>('input[aria-label="Search jobs"]')!;
+    await act(async () => {
+      input.focus();
+      typeInto(input, "Role 12");
+    });
+    expect(input.value).toBe("Role 12");
+    expect(apiMocks.formatDistanceToNow).not.toHaveBeenCalled();
   });
 
   it.each(["/", "/?status=applied&view=board"])("sorts by Ease in both directions from %s", async (url) => {
