@@ -88,11 +88,6 @@ export type WatchRoleFilters = {
   salaryMax?: number;
 };
 
-export type LocationSettings = {
-  country: string;
-  cities: string;
-};
-
 export type CreateJobInput = {
   url: string;
   title?: string;
@@ -164,9 +159,6 @@ export type CompanyScoreWriteInput = {
   /** Omitted preserves the stored citations; null clears them. */
   employmentStabilityCitations?: string[] | null;
 };
-
-/** Alias matching the backend ScoreWriteInput name. */
-export type ScoreWriteInput = CompanyScoreWriteInput;
 
 export type ImportDocumentInput = {
   originalFilename: string;
@@ -305,9 +297,6 @@ export const api = {
 
   listCompanies: () => call<{ companies: CompanyRow[] }>("list_companies"),
 
-  listOpenWatchPositions: (companyId: string) =>
-    call<{ positions: JobListItem[] }>("list_open_watch_positions_cmd", { companyId }),
-
   createCompany: (name: string, careersUrl?: string | null) =>
     call<{ company: Company }>("create_company", {
       input: { name, careersUrl: careersUrl ?? null },
@@ -360,10 +349,6 @@ export const api = {
 
   resetCsvConfig: () => call<CsvConfig>("csv_reset_config"),
 
-  runJobsCycle: () => call<Record<string, unknown>>("run_jobs_cycle_cmd"),
-
-  checkAllPostings: () => call<Record<string, unknown>>("check_all_postings_cmd"),
-
   // Run model (Progress_Contract v1). Responses are validated; a contract
   // violation rejects with `RunContractError`. Backend rejections keep their
   // `code:category[:detail]` strings (see `parseAppError`).
@@ -391,16 +376,6 @@ export const api = {
   dismissRun: (runId: string) => call<{ ok: boolean }>("dismiss_run_cmd", { runId }),
 
   listenRunProgress,
-
-  getWatchRoleKeywords: () => call<string>("get_watch_role_keywords"),
-
-  setWatchRoleKeywords: (keywords: string) =>
-    call<{ ok: boolean }>("set_watch_role_keywords", { keywords }),
-
-  getLocationSettings: () => call<LocationSettings>("get_location_settings_cmd"),
-
-  setLocationSettings: (settings: LocationSettings) =>
-    call<{ ok: boolean }>("set_location_settings_cmd", { settings }),
 
   getFilterCriteria: () => call<FilterCriteria>("get_filter_criteria"),
 

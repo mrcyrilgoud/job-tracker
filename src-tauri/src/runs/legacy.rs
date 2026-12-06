@@ -6,7 +6,6 @@ use serde_json::{json, Value};
 
 use crate::db::paths::DataPaths;
 use crate::error::{AppError, AppResult};
-use crate::jobs::csv::{ExportResult, ImportResult};
 use crate::jobs::posting_check::fetch::PostingFetcher;
 use crate::runs::coordinator::{
     Clock, RunCoordinator, RunExecution, RunRejection, RunRequest, StageItems,
@@ -80,8 +79,7 @@ fn project_execution(execution: RunExecution) -> AppResult<Value> {
 
 /// Owned projection used by the coordinator-backed legacy path. Moving the
 /// stage results into the JSON value avoids cloning the potentially large
-/// watches/careers arrays; the public borrowed helpers below remain available
-/// for callers that already hold a snapshot.
+/// watches/careers arrays.
 fn career_check_summary_owned(snapshot: RunSnapshot, items: StageItems) -> AppResult<Value> {
     match snapshot.run_status {
         RunStatus::Canceled => Err(AppError::coded(
@@ -139,76 +137,6 @@ fn jobs_cycle_summary_owned(snapshot: RunSnapshot, items: StageItems) -> AppResu
     }
 }
 
-/// Project a terminal CareerCheck onto the compact payload used by the
-/// career-source command. CareerCheck runs only watches and careers; it does
-/// not produce posting or CSV results.
-pub fn career_check_summary(snapshot: &RunSnapshot, items: &StageItems) -> AppResult<Value> {
-    match snapshot.run_status {
-        RunStatus::Canceled => Err(AppError::coded(
-            "run_canceled",
-            snapshot.run_id.clone(),
-            format!("Run {} was canceled", snapshot.run_id),
-        )),
-        RunStatus::Error => Err(AppError::coded(
-            "run_failed",
-            snapshot
-                .error_reason
-                .clone()
-                .unwrap_or_else(|| "internal".into()),
-            "Run failed",
-        )),
-        RunStatus::Completed | RunStatus::CompletedWithErrors => Ok(json!({
-            "watches": items.watches.clone(),
-            "careers": items.careers.clone(),
-            "runId": snapshot.run_id.clone(),
-            "runStatus": snapshot.run_status,
-        })),
-        status => Err(AppError::coded(
-            "run_failed",
-            "not_terminal",
-            format!("Run ended in unexpected status {}", status.as_str()),
-        )),
-    }
-}
-
-/// Project a terminal Jobs_Cycle while retaining the historical fields.
-pub fn jobs_cycle_summary(snapshot: &RunSnapshot, items: &StageItems) -> AppResult<Value> {
-    match snapshot.run_status {
-        RunStatus::Canceled => Err(AppError::coded(
-            "run_canceled",
-            snapshot.run_id.clone(),
-            format!("Run {} was canceled", snapshot.run_id),
-        )),
-        RunStatus::Error => Err(AppError::coded(
-            "run_failed",
-            snapshot
-                .error_reason
-                .clone()
-                .unwrap_or_else(|| "internal".into()),
-            "Run failed",
-        )),
-        RunStatus::Completed | RunStatus::CompletedWithErrors => {
-            let out = json!({
-                "postings": snapshot.posting_counts.total(),
-                "watches": items.watches.clone(),
-                "careers": items.careers.clone(),
-                "csv": {
-                    "imported": items.csv_imported.clone(),
-                    "exported": items.csv_exported.clone(),
-                },
-                "runId": snapshot.run_id.clone(),
-                "runStatus": snapshot.run_status,
-            });
-            Ok(out)
-        }
-        status => Err(AppError::coded(
-            "run_failed",
-            "not_terminal",
-            format!("Run ended in unexpected status {}", status.as_str()),
-        )),
-    }
-}
-
 /// Project a terminal Posting_Check_Run onto its historical compact payload.
 pub fn postings_summary(snapshot: &RunSnapshot) -> AppResult<Value> {
     match snapshot.run_status {
@@ -237,13 +165,6 @@ pub fn postings_summary(snapshot: &RunSnapshot) -> AppResult<Value> {
         )),
     }
 }
-
-// Keep these aliases local to this adapter: they document the legacy payload
-// components and make compile-time changes to stage result types obvious.
-#[allow(dead_code)]
-type _LegacyCsvImport = Option<ImportResult>;
-#[allow(dead_code)]
-type _LegacyCsvExport = ExportResult;
 
 #[cfg(test)]
 mod tests {
@@ -292,8 +213,11 @@ mod tests {
 
     #[test]
     fn jobs_cycle_projection_preserves_legacy_keys_and_adds_run_metadata() {
-        let value = jobs_cycle_summary(&snapshot("jobsCycle", "completed"), &StageItems::default())
-            .unwrap();
+        let value = project_execution(RunExecution {
+            snapshot: snapshot("jobsCycle", "completed"),
+            stage_items: StageItems::default(),
+        })
+        .unwrap();
         let object = value.as_object().unwrap();
         for key in [
             "postings",
@@ -316,7 +240,13 @@ mod tests {
             careers: vec![json!({"companyId": "c1"})],
             ..Default::default()
         };
-        let expected = jobs_cycle_summary(&snapshot, &items).unwrap();
+        let expected = json!({
+            "postings": 2,
+            "watches": [{"watchId": "w1"}],
+            "careers": [{"companyId": "c1"}],
+            "csv": {"imported": null, "exported": null},
+            "runId": "r", "runStatus": "completed",
+        });
         let actual = project_execution(RunExecution {
             snapshot,
             stage_items: items,
@@ -337,14 +267,14 @@ mod tests {
 
     #[test]
     fn career_check_projection_contains_only_its_stage_results() {
-        let value = career_check_summary(
-            &snapshot("careerCheck", "completed"),
-            &StageItems {
+        let value = project_execution(RunExecution {
+            snapshot: snapshot("careerCheck", "completed"),
+            stage_items: StageItems {
                 watches: vec![json!({"watchId": "w1"})],
                 careers: vec![json!({"companyId": "c1"})],
                 ..Default::default()
             },
-        )
+        })
         .unwrap();
         assert_eq!(value["watches"], json!([{"watchId": "w1"}]));
         assert_eq!(value["careers"], json!([{"companyId": "c1"}]));

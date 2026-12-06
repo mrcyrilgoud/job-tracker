@@ -3,18 +3,5 @@
   "identifier": "default",
   "description": "Default capabilities for Job Tracker",
   "windows": ["main"],
-  "permissions": [
-    "core:default",
-    "opener:default",
-    "dialog:default",
-    "fs:default",
-    {
-      "identifier": "fs:allow-read",
-      "allow": [{ "path": "$APPDATA/**" }, { "path": "$HOME/**" }]
-    },
-    {
-      "identifier": "fs:allow-write",
-      "allow": [{ "path": "$APPDATA/**" }, { "path": "$HOME/**" }]
-    }
-  ]
+  "permissions": ["core:default", "opener:default", "dialog:default"]
 }

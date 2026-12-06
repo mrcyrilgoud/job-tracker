@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -27,10 +26,10 @@ use crate::jobs::board_discovery::discover_from_url;
 use crate::jobs::check_active::{
     apply_posting_evidence, evaluate_posting, load_posting_check_input,
 };
-use crate::jobs::csv::{export_jobs_csv, get_jobs_csv_status, import_jobs_csv, ImportMode};
+use crate::jobs::csv::{export_jobs_csv, import_jobs_csv, ImportMode};
 use crate::jobs::csv_config::{
-    active_csv_path, clear_custom_csv_path, csv_lock_path, get_csv_config, set_custom_csv_path,
-    validate_csv_path, CsvConfig,
+    clear_custom_csv_path, csv_lock_path, get_csv_config, set_custom_csv_path, validate_csv_path,
+    CsvConfig,
 };
 use crate::jobs::csv_export::{open_csv_command_conn, with_csv_file_lock};
 use crate::jobs::metadata::{resolve_job_metadata, JobMetadata};
@@ -40,8 +39,8 @@ use crate::jobs::service::{
     date_from_boundary, date_to_boundary, delete_job as delete_job_service,
     delete_jobs as delete_jobs_service, dismiss_watch_job, get_job_detail, get_location_settings,
     get_pipeline_counts, get_watch_role_keywords as service_get_keywords, get_weekly_activity,
-    list_job_ids, list_jobs, list_jobs_page, list_open_watch_positions, list_watch_roles_page,
-    partition_statuses, reset_dismissed_watch_job, resolve_title_from_url, save_open_watch_job,
+    list_job_ids, list_jobs, list_jobs_page, list_watch_roles_page, partition_statuses,
+    reset_dismissed_watch_job, resolve_title_from_url, save_open_watch_job,
     set_job_favorite, set_location_settings, set_watch_role_keywords as service_set_keywords,
     toggle_job_favorite, unarchive_job, unarchive_jobs as unarchive_jobs_service, update_job,
     validate_date_range, JobFilters, LocationSettings, UpdateJobInput, WatchRoleFilters,
@@ -58,16 +57,6 @@ use crate::runs::progress::TauriSink;
 use crate::runs::RunRegistry;
 
 pub mod runs;
-
-async fn spawn_blocking_app<T, F>(operation: F) -> AppResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> AppResult<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|error| AppError::from(format!("CSV operation task failed: {error}")))?
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -178,8 +167,6 @@ impl ListJobsArgs {
             location: self.location,
             remote_mode: self.remote_mode,
             date_field: self.date_field,
-            date_from: self.date_from,
-            date_to: self.date_to,
             date_from_boundary,
             date_to_boundary,
             new_from_watch: self.new_from_watch,
@@ -1395,17 +1382,6 @@ pub async fn list_companies(state: State<'_, AppState>) -> AppResult<serde_json:
     })
 }
 
-#[tauri::command]
-pub async fn list_open_watch_positions_cmd(
-    state: State<'_, AppState>,
-    company_id: String,
-) -> AppResult<serde_json::Value> {
-    state.with_db(|conn| {
-        let positions = list_open_watch_positions(conn, &company_id)?;
-        Ok(serde_json::json!({ "positions": positions }))
-    })
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCompanyArgs {
@@ -1656,11 +1632,6 @@ pub async fn attach_document(
 }
 
 #[tauri::command]
-pub async fn detach_document(state: State<'_, AppState>, attachment_id: String) -> AppResult<()> {
-    state.with_db(|conn| documents::detach_document(conn, &attachment_id))
-}
-
-#[tauri::command]
 pub async fn open_document(state: State<'_, AppState>, document_id: String) -> AppResult<()> {
     let path = state.with_db(|conn| {
         let (_doc, path) =
@@ -1670,68 +1641,6 @@ pub async fn open_document(state: State<'_, AppState>, document_id: String) -> A
     tauri_plugin_opener::open_path(path, None::<&str>)
         .map_err(|e| crate::error::AppError::from(e.to_string()))?;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn csv_status(state: State<'_, AppState>) -> AppResult<serde_json::Value> {
-    let paths = state.paths.clone();
-    let app_state = state.inner().clone();
-    let status = spawn_blocking_app(move || {
-        let csv_path = app_state.with_db(|conn| active_csv_path(conn, &paths.jobs_csv_path))?;
-        let conn = open_csv_command_conn(&paths.db_path)?;
-        with_csv_file_lock(&csv_lock_path(&csv_path), || {
-            get_jobs_csv_status(&conn, &csv_path)
-        })
-    })
-    .await?;
-    Ok(serde_json::json!(status))
-}
-
-#[tauri::command]
-pub async fn csv_export(state: State<'_, AppState>) -> AppResult<serde_json::Value> {
-    let paths = state.paths.clone();
-    let app_state = state.inner().clone();
-    let result = spawn_blocking_app(move || {
-        let csv_path = app_state.with_db(|conn| active_csv_path(conn, &paths.jobs_csv_path))?;
-        let conn = open_csv_command_conn(&paths.db_path)?;
-        with_csv_file_lock(&csv_lock_path(&csv_path), || {
-            export_jobs_csv(&conn, &csv_path, None)
-        })
-    })
-    .await?;
-    Ok(serde_json::json!(result))
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CsvImportArgs {
-    pub content: Option<String>,
-    pub dry_run: Option<bool>,
-    pub mode: Option<String>,
-}
-
-#[tauri::command]
-pub async fn csv_import(
-    state: State<'_, AppState>,
-    input: CsvImportArgs,
-) -> AppResult<serde_json::Value> {
-    let mode = match input.mode.as_deref() {
-        Some("overwrite_editable") => ImportMode::OverwriteEditable,
-        _ => ImportMode::Merge,
-    };
-    // Open a dedicated connection so async import does not hold the UI mutex across awaits.
-    let paths = state.paths.clone();
-    let app_state = state.inner().clone();
-    let content = input.content;
-    let dry_run = input.dry_run.unwrap_or(false);
-    let result = spawn_blocking_app(move || {
-        let csv_path = app_state.with_db(|conn| active_csv_path(conn, &paths.jobs_csv_path))?;
-        with_csv_file_lock(&csv_lock_path(&csv_path), || {
-            import_jobs_csv(&paths.db_path, &csv_path, content.as_deref(), dry_run, mode)
-        })
-    })
-    .await?;
-    Ok(serde_json::json!(result))
 }
 
 #[derive(Debug, Deserialize)]
@@ -1909,11 +1818,6 @@ pub async fn check_all_postings_cmd(
 }
 
 #[tauri::command]
-pub async fn get_data_dir(state: State<'_, AppState>) -> AppResult<String> {
-    Ok(state.paths.data_dir.display().to_string())
-}
-
-#[tauri::command]
 pub async fn get_watch_role_keywords(state: State<'_, AppState>) -> AppResult<String> {
     let conn = state.db.lock();
     service_get_keywords(&conn)
@@ -2082,9 +1986,6 @@ pub async fn show_main_window(window: WebviewWindow) -> AppResult<()> {
     let _ = window.set_focus();
     Ok(())
 }
-
-#[allow(dead_code)]
-fn _hashmap_ty(_: HashMap<String, i64>) {}
 
 #[cfg(test)]
 mod filter_command_tests {

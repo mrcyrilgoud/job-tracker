@@ -180,15 +180,6 @@ pub fn attach_document_to_job(
     Ok(row)
 }
 
-pub fn detach_document(conn: &Connection, attachment_id: &str) -> AppResult<()> {
-    conn.execute(
-        "DELETE FROM job_documents WHERE id = ?1",
-        params![attachment_id],
-    )
-    .map_err(map_sqlite)?;
-    Ok(())
-}
-
 pub fn get_document_file_path(
     conn: &Connection,
     documents_dir: &Path,

@@ -444,10 +444,6 @@ export function visiblePostings(state: RunViewState): PostingProgress[] {
   return state.filter === "attention" ? rows.filter(needsAttention) : [...rows];
 }
 
-export function retryEligiblePostings(snapshot: RunSnapshot | null): PostingProgress[] {
-  return (snapshot?.postings ?? []).filter(isRetryEligible);
-}
-
 export function attentionPostings(snapshot: RunSnapshot | null): PostingProgress[] {
   return (snapshot?.postings ?? []).filter(needsAttention);
 }
@@ -515,14 +511,6 @@ export const STAGE_OUTCOME_LABELS: Record<StageOutcome, string> = {
 
 export function runStatusLabel(status: RunStatus): string {
   return RUN_STATUS_LABELS[status];
-}
-
-export function postingStatusLabel(status: PostingStatus): string {
-  return POSTING_STATUS_LABELS[status];
-}
-
-export function postingStateLabel(state: PostingStateValue): string {
-  return POSTING_STATE_LABELS[state];
 }
 
 /** "Done: Open", "Checking", "Error", ... */

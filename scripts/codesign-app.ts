@@ -3,7 +3,7 @@ import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 export type SpawnFn = (
   command: string,
   args: readonly string[],
-  options?: { encoding?: BufferEncoding },
+  options: { encoding: "utf8" },
 ) => SpawnSyncReturns<string>;
 
 function spawnFailureMessage(result: SpawnSyncReturns<string>, fallback: string): string {

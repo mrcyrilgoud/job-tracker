@@ -32,7 +32,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_fs::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -96,7 +95,6 @@ pub fn run() {
             commands::set_job_favorite_cmd,
             commands::check_job_posting,
             commands::list_companies,
-            commands::list_open_watch_positions_cmd,
             commands::create_company,
             commands::create_watch,
             commands::delete_watch,
@@ -110,11 +108,7 @@ pub fn run() {
             commands::list_documents,
             commands::import_document,
             commands::attach_document,
-            commands::detach_document,
             commands::open_document,
-            commands::csv_status,
-            commands::csv_export,
-            commands::csv_import,
             commands::csv_config,
             commands::csv_path_status,
             commands::csv_configure,
@@ -127,7 +121,6 @@ pub fn run() {
             commands::runs::get_run_cmd,
             commands::runs::get_current_run_cmd,
             commands::runs::dismiss_run_cmd,
-            commands::get_data_dir,
             commands::get_watch_role_keywords,
             commands::set_watch_role_keywords,
             commands::get_location_settings_cmd,

@@ -268,7 +268,7 @@ sequenceDiagram
 
 ### Documents
 
-`documents.rs:14-40` accepts only PDF, DOCX, and TXT content within a 10 MB limit. `import_document` (42-107) validates bytes, hashes them, writes a temporary content-addressed file, and inserts/reuses its database row. The command layer commits that row before calling `finalize_staged_document` (108-137), which moves the file into its final path; a failed finalization removes the row so the library never advertises a missing file. Lines 156-215 attach, detach, and resolve document paths; lines 218-301 list documents with usage context.
+`documents.rs:14-40` accepts only PDF, DOCX, and TXT content within a 10 MB limit. `import_document` (42-107) validates bytes, hashes them, writes a temporary content-addressed file, and inserts/reuses its database row. The command layer commits that row before calling `finalize_staged_document` (108-137), which moves the file into its final path; a failed finalization removes the row so the library never advertises a missing file. `attach_document` links documents to jobs. `get_document_file_path` resolves their paths, and the document list includes usage context.
 
 ### CSV
 

@@ -422,10 +422,6 @@ pub struct JobFilters {
     pub remote_mode: Option<String>,
     /// Date field to range-filter on: `"appliedAt"` | `"postingDate"` | `"lastCheckedAt"`.
     pub date_field: Option<String>,
-    /// Inclusive start date in `YYYY-MM-DD` form (raw user input).
-    pub date_from: Option<String>,
-    /// Inclusive end date in `YYYY-MM-DD` form (raw user input).
-    pub date_to: Option<String>,
     /// Precomputed start-of-range boundary string for parameterized `>=` comparison.
     pub date_from_boundary: Option<String>,
     /// Precomputed end-of-range boundary string for parameterized `<=` comparison.
@@ -724,7 +720,6 @@ pub struct LocationSettings {
 /// order, without deduplication). Callers decide policy on the split:
 /// GUI/IPC apply the valid set when it is non-empty and drop invalids; the CLI
 /// rejects the request if any invalid value is present.
-#[allow(dead_code)] // wired into the IPC/CLI boundaries by later tasks
 pub fn partition_statuses(requested: &[String]) -> (Vec<String>, Vec<String>) {
     let mut valid = Vec::new();
     let mut invalid = Vec::new();
@@ -759,7 +754,6 @@ pub fn escape_like(input: &str) -> String {
 /// Map a wire-level date field name to its SQLite column. Returns `None` for
 /// any value outside the supported set, so no user-supplied text ever reaches
 /// the SQL string (only these static column fragments do).
-#[allow(dead_code)] // wired into the date-range SQL fragment by later tasks
 pub fn date_column(field: Option<&str>) -> Option<&'static str> {
     match field {
         Some("appliedAt") => Some("j.applied_at"),
@@ -773,7 +767,6 @@ pub fn date_column(field: Option<&str>) -> Option<&'static str> {
 /// date. The bare date sorts at or before any same-day ISO-8601 timestamp (and
 /// equals a bare-date stored value), so `col >= start_boundary` includes the
 /// whole start day. See the Data Models section of the design.
-#[allow(dead_code)] // wired into the IPC/CLI boundaries by later tasks
 pub fn date_from_boundary(date: &str) -> String {
     date.to_string()
 }
@@ -782,7 +775,6 @@ pub fn date_from_boundary(date: &str) -> String {
 /// Suffixing the date with `~` (0x7E) — which sorts after `T`, digits, and `Z`
 /// — makes every same-day timestamp compare `<= end_boundary`, so the whole end
 /// day is included. See the Data Models section of the design.
-#[allow(dead_code)] // wired into the IPC/CLI boundaries by later tasks
 pub fn date_to_boundary(date: &str) -> String {
     format!("{date}~")
 }
@@ -1424,47 +1416,9 @@ pub fn list_watch_roles_page(
     })
 }
 
-/// The latest known open snapshot from a company's connected ATS boards.
-/// This intentionally includes roles the user previously dismissed: declining
-/// a role is a personal triage choice, not evidence that the company closed it.
-pub fn list_open_watch_positions(
-    conn: &Connection,
-    company_id: &str,
-) -> AppResult<Vec<JobListItem>> {
-    // Coarse SQL pre-filter only (company + active + supported providers). The
-    // fine-grained location/keyword matching that used to be built here from
-    // `expand_country_keywords`/`expand_location_keywords` is now evaluated in
-    // memory by the single filter engine (Req 10.1, 10.2), so every watch
-    // listing agrees on inclusion.
-    let sql = format!(
-        "SELECT {}, c.name
-         FROM jobs j INNER JOIN companies c ON j.company_id = c.id
-         WHERE j.company_id = ?1
-           AND j.posting_state = 'active'
-           AND j.source IN ('greenhouse', 'lever', 'ashby')
-         ORDER BY j.updated_at DESC",
-        job_cols(Some("j"))
-    );
-
-    let mut stmt = conn.prepare(&sql).map_err(map_sqlite)?;
-    let rows = stmt
-        .query_map(params![company_id], |row| {
-            Ok(JobListItem {
-                job: map_job(row)?,
-                company_name: row.get(JOB_COL_COUNT)?,
-            })
-        })
-        .map_err(map_sqlite)?;
-
-    let mut out = rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite)?;
-
-    retain_watch_positions_matching_criteria(conn, &mut out)?;
-
-    Ok(out)
-}
-
 /// Keep watch positions included by the shared filter engine.
 /// Criteria lookup failures retain the existing fail-open behavior.
+#[cfg(test)]
 pub(crate) fn retain_watch_positions_matching_criteria(
     conn: &Connection,
     positions: &mut Vec<JobListItem>,
@@ -2752,12 +2706,6 @@ mod tests {
         );
         assert_scores(
             serde_json::to_value(
-                &list_open_watch_positions(&conn, "projection-company").unwrap()[0].job,
-            )
-            .unwrap(),
-        );
-        assert_scores(
-            serde_json::to_value(
                 &list_watch_roles_page(
                     &conn,
                     WatchRoleFilters {
@@ -3853,7 +3801,17 @@ mod tests {
         .unwrap();
 
         dismiss_watch_job(&conn, &job_id).unwrap();
-        let positions = list_open_watch_positions(&conn, &company.id).unwrap();
+        let positions = list_watch_roles_page(
+            &conn,
+            WatchRoleFilters {
+                company_id: Some(company.id),
+                open_only: Some(true),
+                ..WatchRoleFilters::default()
+            },
+            None,
+        )
+        .unwrap()
+        .jobs;
         assert_eq!(positions.len(), 1);
         assert_eq!(
             positions[0].job.watch_disposition.as_deref(),
@@ -5815,8 +5773,6 @@ mod tests {
                 &conn,
                 JobFilters {
                     date_field: Some(field.to_string()),
-                    date_from: from.map(str::to_string),
-                    date_to: to.map(str::to_string),
                     date_from_boundary: from_boundary.clone(),
                     date_to_boundary: to_boundary.clone(),
                     ..JobFilters::default()
@@ -6079,8 +6035,6 @@ mod tests {
             let date_active = use_date && (from.is_some() || to.is_some());
             let date_filter = JobFilters {
                 date_field: Some("appliedAt".to_string()),
-                date_from: from.map(str::to_string),
-                date_to: to.map(str::to_string),
                 date_from_boundary: from.map(date_from_boundary),
                 date_to_boundary: to.map(date_to_boundary),
                 ..JobFilters::default()
@@ -6099,8 +6053,6 @@ mod tests {
             }
             if date_active {
                 combined.date_field = Some("appliedAt".to_string());
-                combined.date_from = from.map(str::to_string);
-                combined.date_to = to.map(str::to_string);
                 combined.date_from_boundary = from.map(date_from_boundary);
                 combined.date_to_boundary = to.map(date_to_boundary);
             }
@@ -6205,8 +6157,6 @@ mod tests {
                 location: Some(loc_query.clone()),
                 remote_mode: Some(mode.to_string()),
                 date_field: date_field_opt.clone(),
-                date_from: from.map(str::to_string),
-                date_to: to.map(str::to_string),
                 date_from_boundary: from_boundary.clone(),
                 date_to_boundary: to_boundary.clone(),
                 ..JobFilters::default()
@@ -6220,8 +6170,6 @@ mod tests {
                 location: Some(loc_query.clone()),
                 remote_mode: Some(mode.to_string()),
                 date_field: date_field_opt.clone(),
-                date_from: from.map(str::to_string),
-                date_to: to.map(str::to_string),
                 date_from_boundary: from_boundary,
                 date_to_boundary: to_boundary,
                 ..JobFilters::default()

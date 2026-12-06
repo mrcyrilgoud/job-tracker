@@ -1,8 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  appliedSortFromUrl,
-  defaultAppliedSortDirection,
+  defaultJobListSortDirection,
   DEFAULT_APPLIED_SORT,
   DEFAULT_JOB_LIST_SORT,
   jobListSortFromUrl,
@@ -10,16 +9,16 @@ import {
 
 describe("Applied sort URL state", () => {
   it("defaults to newest date applied first", () => {
-    expect(appliedSortFromUrl(new URLSearchParams(), null)).toEqual(DEFAULT_APPLIED_SORT);
+    expect(jobListSortFromUrl(new URLSearchParams(), true, null)).toEqual(DEFAULT_APPLIED_SORT);
   });
 
   it("uses the natural direction when the URL has a field without an order", () => {
-    expect(appliedSortFromUrl(new URLSearchParams("appliedSort=companyName"), null)).toEqual({
+    expect(jobListSortFromUrl(new URLSearchParams("appliedSort=companyName"), true, null)).toEqual({
       field: "companyName",
       direction: "ascending",
     });
-    expect(defaultAppliedSortDirection("appliedAt")).toBe("descending");
-    expect(defaultAppliedSortDirection("appeal")).toBe("descending");
+    expect(defaultJobListSortDirection("appliedAt")).toBe("descending");
+    expect(defaultJobListSortDirection("appeal")).toBe("descending");
   });
 
   it("translates existing sort URLs for the Applied tab", () => {
@@ -30,13 +29,14 @@ describe("Applied sort URL state", () => {
       ["appealLowToHigh", { field: "appeal", direction: "ascending" }],
       ["companyAz", { field: "companyName", direction: "ascending" }],
     ] as const) {
-      expect(appliedSortFromUrl(new URLSearchParams(), legacySort)).toEqual(expected);
+      expect(jobListSortFromUrl(new URLSearchParams(), true, legacySort)).toEqual(expected);
     }
   });
 
   it("lets the explicit Applied parameters override legacy sort values", () => {
-    expect(appliedSortFromUrl(
+    expect(jobListSortFromUrl(
       new URLSearchParams("sort=oldest&appliedSort=postingDate&appliedOrder=ascending"),
+      true,
       "oldest",
     )).toEqual({ field: "postingDate", direction: "ascending" });
   });

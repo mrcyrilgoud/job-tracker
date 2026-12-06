@@ -76,8 +76,3 @@ export function jobListSortFromUrl(
   }
   return appliedTab ? DEFAULT_APPLIED_SORT : DEFAULT_JOB_LIST_SORT;
 }
-
-/** Preserve compatibility for existing imports while sorting is shared by all Jobs views. */
-export const appliedSortFromUrl = (searchParams: URLSearchParams, legacySort: JobSort | null) =>
-  jobListSortFromUrl(searchParams, true, legacySort);
-export const defaultAppliedSortDirection = defaultJobListSortDirection;

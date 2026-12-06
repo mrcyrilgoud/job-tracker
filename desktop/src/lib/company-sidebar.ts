@@ -32,8 +32,6 @@ export const COMPANY_SORT_OPTIONS = [
 
 export type CompanySortOption = (typeof COMPANY_SORT_OPTIONS)[number]["value"];
 
-export type CompanySortGroup = (typeof COMPANY_SORT_OPTIONS)[number]["group"];
-
 export const DEFAULT_COMPANY_SORT: CompanySortOption = "nameAsc";
 
 export const COMPANY_FILTERS = [

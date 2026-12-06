@@ -551,10 +551,6 @@ impl ScoreService {
     pub fn read(conn: &Connection, company_id: &str) -> AppResult<CompanyScores> {
         read_company_scores(conn, company_id)
     }
-
-    pub fn read_optional(conn: &Connection, company_id: &str) -> AppResult<Option<CompanyScores>> {
-        read_company_scores_optional(conn, company_id)
-    }
 }
 
 /// Apply a score write and return the complete, freshly-read score metadata.
@@ -613,31 +609,6 @@ pub fn read_company_scores(conn: &Connection, company_id: &str) -> AppResult<Com
     .optional()
     .map_err(map_sqlite)?
     .ok_or_else(|| AppError::from("Company not found"))
-}
-
-/// Optional form of [`read_company_scores`] for list/detail queries where a
-/// missing company is a normal absence rather than a user-facing error.
-pub fn read_company_scores_optional(
-    conn: &Connection,
-    company_id: &str,
-) -> AppResult<Option<CompanyScores>> {
-    conn.query_row(
-        "SELECT company_stability, company_stability_rationale,
-                company_stability_citations, company_stability_scored_at,
-                company_stability_scored_by, employment_stability,
-                employment_stability_rationale, employment_stability_citations,
-                employment_stability_scored_at, employment_stability_scored_by
-         FROM companies WHERE id = ?1",
-        params![company_id],
-        map_company_scores,
-    )
-    .optional()
-    .map_err(map_sqlite)
-}
-
-/// Compatibility alias for read paths that use a `get_*` naming convention.
-pub fn get_company_scores(conn: &Connection, company_id: &str) -> AppResult<Option<CompanyScores>> {
-    read_company_scores_optional(conn, company_id)
 }
 
 fn map_company_scores(row: &rusqlite::Row<'_>) -> rusqlite::Result<CompanyScores> {

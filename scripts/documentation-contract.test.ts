@@ -78,20 +78,18 @@ test("AGENTS documents the score-file mappings and summary/exit contract", () =>
   }
 
   assert.deepEqual(
-    rustStringArray(
-      importer,
-      /const SUPPORTED_KEYS: \[&str; 6\] = \[(.*?)\];/s,
-      "score-file supported mappings",
-    ),
+    [...importer.matchAll(/validate_(?:score|rationale|citations)_field\(\s*object,\s*"([^"]+)"/g)]
+      .map((match) => match[1])
+      .sort(),
     [
-      "score",
-      "rationale",
       "citations",
-      "employment_stability",
-      "employment_rationale",
       "employment_citations",
+      "employment_rationale",
+      "employment_stability",
+      "rationale",
+      "score",
     ],
-    "documented mappings must match the importer mapping list",
+    "documented mappings must match the fields the importer validates",
   );
 });
 

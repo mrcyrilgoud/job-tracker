@@ -141,19 +141,6 @@ pub struct ImportResult {
     pub changes: Vec<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CsvStatus {
-    pub path: String,
-    pub exists: bool,
-    pub file_mtime: Option<String>,
-    pub last_export_at: Option<String>,
-    pub last_import_at: Option<String>,
-    pub row_count_db: usize,
-    pub row_count_csv: Option<usize>,
-    pub drift: bool,
-}
-
 fn normalize_nullable(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -432,45 +419,6 @@ fn export_jobs_csv_with_last_import_at(
         path: csv_path.display().to_string(),
         exported_at,
         row_count: rows.len(),
-    })
-}
-
-pub fn get_jobs_csv_status(conn: &Connection, csv_path: &Path) -> AppResult<CsvStatus> {
-    let sync = read_sync_state(csv_path);
-    let exists = csv_path.exists();
-    let mut file_mtime = None;
-    let mut row_count_csv = None;
-    if exists {
-        if let Ok(meta) = fs::metadata(csv_path) {
-            if let Ok(modified) = meta.modified() {
-                let dt: chrono::DateTime<chrono::Utc> = modified.into();
-                file_mtime = Some(dt.to_rfc3339());
-            }
-        }
-        if let Ok(text) = fs::read_to_string(csv_path) {
-            let parsed = parse_csv(&text);
-            row_count_csv = Some(parsed.len().saturating_sub(1));
-        }
-    }
-    let row_count_db = load_job_rows(conn)?.len();
-    let drift = exists
-        && (sync.last_export_at.is_none()
-            || file_mtime
-                .as_ref()
-                .zip(sync.last_export_at.as_ref())
-                .map(|(m, e)| m > e)
-                .unwrap_or(false)
-            || row_count_csv.map(|c| c != row_count_db).unwrap_or(false));
-
-    Ok(CsvStatus {
-        path: csv_path.display().to_string(),
-        exists,
-        file_mtime,
-        last_export_at: sync.last_export_at,
-        last_import_at: sync.last_import_at,
-        row_count_db,
-        row_count_csv,
-        drift,
     })
 }
 

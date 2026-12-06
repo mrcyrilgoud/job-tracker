@@ -28,7 +28,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use tokio::task::JoinSet;
 
-use crate::ats::sync::{apply_watch_sync, apply_watch_sync_ref, fetch_remote_jobs};
+use crate::ats::sync::{apply_watch_sync_ref, fetch_remote_jobs};
 use crate::ats::{listing_url, AtsJob};
 use crate::error::{AppError, AppResult};
 use crate::runs::model::{StageName, StageOutcome};
@@ -72,19 +72,13 @@ pub fn load_watch_targets(conn: &Connection) -> AppResult<Vec<WatchTarget>> {
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// The pre-fetched remote jobs for one watch, keyed by watch id. `Ok` carries
-/// the remote listing; `Err` carries the failure message that `apply_watch_sync`
-/// records as failure bookkeeping (an item-level, not stage-level, failure).
-type FetchedWatch = (String, Result<Vec<crate::ats::AtsJob>, String>);
-
 /// Run the watches stage against the caller's connection.
 ///
 /// `progress` is called with a [`StageProgress`] at start (`InProgress`, 0/total),
 /// after each applied item, and once at completion. `on_item` is called with the
 /// applied watch id right before its progress snapshot. Neither blocks the stage.
 ///
-/// Production callers pass the real network fetcher; use
-/// [`run_watches_stage_with_fetch`] to inject pre-fetched data in tests.
+/// Uses the real network fetcher. Offline adapters live with the tests.
 pub async fn run_watches_stage(
     conn: &mut Connection,
     mut progress: impl FnMut(StageProgress),
@@ -196,51 +190,6 @@ async fn run_watches_stage_live(
     })
 }
 
-/// The stage body with an injectable fetch step, so tests can supply
-/// pre-fetched data and exercise the apply path offline.
-///
-/// `fetch` receives the watch targets and returns the pre-fetched remote jobs
-/// keyed by watch id. Every fetched entry is then applied sequentially through
-/// `apply_watch_sync`; an apply/DB failure returns a stage-level `Err`.
-pub async fn run_watches_stage_with_fetch<Fut>(
-    conn: &mut Connection,
-    targets: Vec<WatchTarget>,
-    progress: &mut impl FnMut(StageProgress),
-    on_item: &mut impl FnMut(&str),
-    fetch: impl FnOnce(Vec<WatchTarget>) -> Fut,
-) -> AppResult<WatchesStageResult>
-where
-    Fut: std::future::Future<Output = AppResult<Vec<FetchedWatch>>>,
-{
-    let total = targets.len();
-    progress(stage_progress(StageOutcome::InProgress, 0, total, None));
-
-    let fetched = fetch(targets).await?;
-
-    let mut items = Vec::with_capacity(fetched.len());
-    let mut completed = 0usize;
-    for (watch_id, remote) in fetched {
-        // A stage-level Err is returned only when the apply step fails (Req 2.2).
-        let result = apply_watch_sync(conn, &watch_id, remote)?;
-        on_item(&watch_id);
-        items.push(serde_json::json!({ "watchId": watch_id, "result": result }));
-        completed += 1;
-        progress(stage_progress(
-            StageOutcome::InProgress,
-            completed,
-            total,
-            None,
-        ));
-    }
-
-    let progress_final = stage_progress(StageOutcome::Succeeded, total, total, None);
-    progress(progress_final.clone());
-    Ok(WatchesStageResult {
-        items,
-        progress: progress_final,
-    })
-}
-
 fn stage_progress(
     outcome: StageOutcome,
     current: usize,
@@ -259,6 +208,54 @@ fn stage_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ats::sync::apply_watch_sync;
+
+    type FetchedWatch = (String, Result<Vec<crate::ats::AtsJob>, String>);
+
+    /// The stage body with an injectable fetch step, so tests can supply
+    /// pre-fetched data and exercise the apply path offline.
+    ///
+    /// `fetch` receives the watch targets and returns the pre-fetched remote jobs
+    /// keyed by watch id. Every fetched entry is then applied sequentially through
+    /// `apply_watch_sync`; an apply/DB failure returns a stage-level `Err`.
+    async fn run_watches_stage_with_fetch<Fut>(
+        conn: &mut Connection,
+        targets: Vec<WatchTarget>,
+        progress: &mut impl FnMut(StageProgress),
+        on_item: &mut impl FnMut(&str),
+        fetch: impl FnOnce(Vec<WatchTarget>) -> Fut,
+    ) -> AppResult<WatchesStageResult>
+    where
+        Fut: std::future::Future<Output = AppResult<Vec<FetchedWatch>>>,
+    {
+        let total = targets.len();
+        progress(stage_progress(StageOutcome::InProgress, 0, total, None));
+
+        let fetched = fetch(targets).await?;
+
+        let mut items = Vec::with_capacity(fetched.len());
+        let mut completed = 0usize;
+        for (watch_id, remote) in fetched {
+            // A stage-level Err is returned only when the apply step fails (Req 2.2).
+            let result = apply_watch_sync(conn, &watch_id, remote)?;
+            on_item(&watch_id);
+            items.push(serde_json::json!({ "watchId": watch_id, "result": result }));
+            completed += 1;
+            progress(stage_progress(
+                StageOutcome::InProgress,
+                completed,
+                total,
+                None,
+            ));
+        }
+
+        let progress_final = stage_progress(StageOutcome::Succeeded, total, total, None);
+        progress(progress_final.clone());
+        Ok(WatchesStageResult {
+            items,
+            progress: progress_final,
+        })
+    }
     use crate::ats::AtsJob;
     use crate::companies::{create_company, insert_watch};
     use crate::db::migrate::migrate;

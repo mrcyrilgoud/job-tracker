@@ -266,16 +266,6 @@ export function createFixtureBackend() {
   const handlers: Record<string, (args?: Record<string, unknown>) => unknown> = {
     list_companies: () => ({ companies: companyRows() }),
 
-    list_open_watch_positions_cmd: (args) => ({
-      positions: jobs
-        .filter((j) => j.companyId === args?.companyId)
-        .filter((j) => j.postingState === "active" && j.source !== "manual")
-        .map((j) => ({
-          job: j,
-          companyName: companies.find((c) => c.id === j.companyId)?.name ?? "Unknown",
-        })),
-    }),
-
     list_jobs_cmd: (args) => {
       const filters = (args?.filters ?? null) as Record<string, unknown> | null;
       return {
@@ -440,8 +430,6 @@ export function createFixtureBackend() {
       };
     },
 
-    run_jobs_cycle_cmd: () => ({ ok: true }),
-    check_all_postings_cmd: () => ({ ok: true }),
     list_documents: () => ({ documents: [] }),
 
     get_job: (args) => {

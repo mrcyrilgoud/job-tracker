@@ -553,8 +553,6 @@ pub fn handle_list(
         location: args.location,
         remote_mode,
         date_field: args.date_field,
-        date_from: args.date_from,
-        date_to: args.date_to,
         date_from_boundary: date_from_bound,
         date_to_boundary: date_to_bound,
         new_from_watch: None,

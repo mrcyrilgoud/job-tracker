@@ -1,10 +1,7 @@
-//! Score-file validation and planning primitives.
+//! Score-file validation, planning, and application.
 //!
-//! This module deliberately stops at the database boundary. It parses and
-//! validates the complete JSON file, maps the six supported fields into the
-//! shared score-service request, and provides the stable summary envelope used
-//! by the CLI. Database matching and per-entry application are layered on top
-//! by the score import command.
+//! Validates the complete JSON file before matching companies and applying
+//! changes through the shared score service.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -22,15 +19,6 @@ use serde_json::{Map, Value};
 
 pub const MAX_SCORE_FILE_ENTRIES: usize = 5_000;
 
-const SUPPORTED_KEYS: [&str; 6] = [
-    "score",
-    "rationale",
-    "citations",
-    "employment_stability",
-    "employment_rationale",
-    "employment_citations",
-];
-
 /// One normalized, validated score entry. `position` is intentionally the
 /// source array index rather than a one-based display row number.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,15 +27,6 @@ pub struct ValidatedScoreEntry {
     pub name: Option<String>,
     pub tracker_names: Vec<String>,
     pub write: ScoreWriteInput,
-}
-
-impl ValidatedScoreEntry {
-    pub fn matching_names(&self) -> impl Iterator<Item = &str> {
-        self.tracker_names
-            .iter()
-            .map(String::as_str)
-            .chain(self.name.as_deref())
-    }
 }
 
 /// The file-level result passed to the database-aware planner. Invalid entries
@@ -473,36 +452,6 @@ fn validate_citations_field(
         ImportItem::entry(position, name).with_reason(format!("{key}: {reason}"))
     })?;
     Ok(OptionalField::Present(normalized))
-}
-
-/// Keep this helper private to the module but expose the supported mapping for
-/// tests and future callers that need to filter unknown research fields.
-pub fn supported_score_keys() -> &'static [&'static str] {
-    &SUPPORTED_KEYS
-}
-
-/// A deterministic, database-independent plan containing all entries that
-/// survived file validation. The database-aware layer fills applied,
-/// unchanged, unmatched, and conflict groups without reparsing the file.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScoreImportPlan {
-    pub file: ValidatedScoreFile,
-    pub summary: ImportSummary,
-}
-
-impl ScoreImportPlan {
-    pub fn new(file: ValidatedScoreFile, dry_run: bool) -> Self {
-        let summary = ImportSummary::from_file_validation(&file, dry_run);
-        Self { file, summary }
-    }
-
-    pub fn entries_by_position(&self) -> BTreeMap<usize, &ValidatedScoreEntry> {
-        self.file
-            .entries
-            .iter()
-            .map(|entry| (entry.position, entry))
-            .collect()
-    }
 }
 
 #[cfg(test)]

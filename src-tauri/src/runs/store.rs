@@ -1507,7 +1507,8 @@ fn evidence_row(
     ))
 }
 
-pub fn load_authoritative_evidence(
+#[cfg(test)]
+pub(crate) fn load_authoritative_evidence(
     conn: &Connection,
     run_id: &str,
     job_id: &str,

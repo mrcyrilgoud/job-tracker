@@ -44,8 +44,6 @@ export type DetectedBoard = {
 };
 
 export type CompanyScoreSource = "manual" | "import";
-/** Alias matching the backend score source name. */
-export type ScoreSource = CompanyScoreSource;
 
 /** Company-owned stability scores and their supporting metadata. */
 export type CompanyScores = {
@@ -240,13 +238,6 @@ export type JobListSort = {
   field: JobListSortField;
   direction: JobListSortDirection;
 };
-
-/** @deprecated Use JobListSort for all Jobs-page views. */
-export type AppliedJobSortField = JobListSortField;
-/** @deprecated Use JobListSortDirection for all Jobs-page views. */
-export type AppliedJobSortDirection = JobListSortDirection;
-/** @deprecated Use JobListSort for all Jobs-page views. */
-export type AppliedJobSort = JobListSort;
 
 export type JobListPageCursor = {
   sort: JobSort;

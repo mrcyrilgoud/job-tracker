@@ -67,9 +67,6 @@ pub fn load_careers_targets(conn: &Connection) -> AppResult<Vec<CareersTarget>> 
     Ok(rows.collect::<Result<Vec<_>, _>>()?)
 }
 
-/// A fetched careers page: `(company_id, name, Ok((hash, normalized_text)) | Err(message))`.
-type FetchedCareers = (String, String, AppResult<(String, String)>);
-
 /// Run the careers stage against the caller's connection.
 ///
 /// `progress` is called with a [`StageProgress`] at start (`InProgress`, 0/total),
@@ -77,8 +74,7 @@ type FetchedCareers = (String, String, AppResult<(String, String)>);
 /// applied company name right before its progress snapshot, in apply order (the
 /// original runner emitted `Checked {name}` in fetch-completion order).
 ///
-/// Production callers use the real fetcher; [`run_careers_stage_with_fetch`]
-/// injects pre-fetched data for offline tests.
+/// Uses the real network fetcher. Offline adapters live with the tests.
 pub async fn run_careers_stage(
     conn: &mut Connection,
     mut progress: impl FnMut(StageProgress),
@@ -185,60 +181,6 @@ async fn run_careers_stage_live(
     })
 }
 
-/// The stage body with an injectable fetch step, so tests can supply
-/// pre-fetched data and exercise the apply path offline.
-pub async fn run_careers_stage_with_fetch<Fut>(
-    conn: &mut Connection,
-    targets: Vec<CareersTarget>,
-    progress: &mut impl FnMut(StageProgress),
-    on_item: &mut impl FnMut(&str),
-    fetch: impl FnOnce(Vec<CareersTarget>) -> Fut,
-) -> AppResult<CareersStageResult>
-where
-    Fut: std::future::Future<Output = AppResult<Vec<FetchedCareers>>>,
-{
-    let total = targets.len();
-    progress(stage_progress(StageOutcome::InProgress, 0, total, None));
-
-    let fetched = fetch(targets).await?;
-
-    let mut items = Vec::with_capacity(fetched.len());
-    let mut completed = 0usize;
-    for (company_id, name, fetched) in fetched {
-        match fetched {
-            // A stage-level Err is returned only when the apply step fails.
-            Ok((hash, text)) => {
-                let result = apply_careers_check(conn, &company_id, &name, &hash, &text)?;
-                items.push(serde_json::json!({ "companyId": company_id, "result": result }));
-            }
-            // A per-item fetch failure stays an item-level result, exactly as
-            // the original runner loop did.
-            Err(e) => {
-                items.push(serde_json::json!({
-                    "companyId": company_id,
-                    "result": { "changed": false, "reason": e.to_string() }
-                }));
-            }
-        }
-        // Reported in apply order, matching the original `Checked {name}` emit.
-        on_item(&name);
-        completed += 1;
-        progress(stage_progress(
-            StageOutcome::InProgress,
-            completed,
-            total,
-            None,
-        ));
-    }
-
-    let progress_final = stage_progress(StageOutcome::Succeeded, total, total, None);
-    progress(progress_final.clone());
-    Ok(CareersStageResult {
-        items,
-        progress: progress_final,
-    })
-}
-
 fn stage_progress(
     outcome: StageOutcome,
     current: usize,
@@ -257,6 +199,62 @@ fn stage_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type FetchedCareers = (String, String, AppResult<(String, String)>);
+
+    /// The stage body with an injectable fetch step, so tests can supply
+    /// pre-fetched data and exercise the apply path offline.
+    async fn run_careers_stage_with_fetch<Fut>(
+        conn: &mut Connection,
+        targets: Vec<CareersTarget>,
+        progress: &mut impl FnMut(StageProgress),
+        on_item: &mut impl FnMut(&str),
+        fetch: impl FnOnce(Vec<CareersTarget>) -> Fut,
+    ) -> AppResult<CareersStageResult>
+    where
+        Fut: std::future::Future<Output = AppResult<Vec<FetchedCareers>>>,
+    {
+        let total = targets.len();
+        progress(stage_progress(StageOutcome::InProgress, 0, total, None));
+
+        let fetched = fetch(targets).await?;
+
+        let mut items = Vec::with_capacity(fetched.len());
+        let mut completed = 0usize;
+        for (company_id, name, fetched) in fetched {
+            match fetched {
+                // A stage-level Err is returned only when the apply step fails.
+                Ok((hash, text)) => {
+                    let result = apply_careers_check(conn, &company_id, &name, &hash, &text)?;
+                    items.push(serde_json::json!({ "companyId": company_id, "result": result }));
+                }
+                // A per-item fetch failure stays an item-level result, exactly as
+                // the original runner loop did.
+                Err(e) => {
+                    items.push(serde_json::json!({
+                        "companyId": company_id,
+                        "result": { "changed": false, "reason": e.to_string() }
+                    }));
+                }
+            }
+            // Reported in apply order, matching the original `Checked {name}` emit.
+            on_item(&name);
+            completed += 1;
+            progress(stage_progress(
+                StageOutcome::InProgress,
+                completed,
+                total,
+                None,
+            ));
+        }
+
+        let progress_final = stage_progress(StageOutcome::Succeeded, total, total, None);
+        progress(progress_final.clone());
+        Ok(CareersStageResult {
+            items,
+            progress: progress_final,
+        })
+    }
     use crate::companies::create_company;
     use crate::db::migrate::migrate;
     use rusqlite::params;
