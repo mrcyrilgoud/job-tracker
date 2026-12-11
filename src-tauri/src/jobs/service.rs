@@ -442,6 +442,10 @@ pub struct JobFilters {
     /// Lower bound on `jobs.updated_at` (`j.updated_at >= ?`). Already normalized
     /// by the caller: a date-only value becomes a start-of-day boundary string.
     pub updated_since: Option<String>,
+    /// Lower bound on `jobs.created_at` (`j.created_at >= ?`). Same bound shape
+    /// as `updated_since`. Used by `--created-since` so agents can read jobs
+    /// discovered since a cursor without matching later sync touches.
+    pub created_since: Option<String>,
     /// Optional row cap applied as `LIMIT ?` — used to cap watch-preview fetches.
     pub limit: Option<usize>,
 }
@@ -825,16 +829,27 @@ pub fn validate_date_range(from: Option<&str>, to: Option<&str>) -> AppResult<()
 }
 
 /// Normalize an `--updated-since` value into a string-comparable lower bound for
-/// `jobs.updated_at`. Accepts either a `YYYY-MM-DD` calendar date (mapped to the
-/// start-of-day boundary, consistent with `date_from_boundary`) or an ISO-8601
-/// datetime (`2026-11-01T00:00:00Z` / `...-08:00`). Any other value is rejected
-/// by name so the CLI can exit nonzero and print no rows.
+/// `jobs.updated_at`. See [`parse_since_bound`].
 pub fn parse_updated_since_bound(raw: &str) -> AppResult<String> {
+    parse_since_bound("--updated-since", raw)
+}
+
+/// Normalize a `--created-since` value into a string-comparable lower bound for
+/// `jobs.created_at`. Same grammar as [`parse_updated_since_bound`].
+pub fn parse_created_since_bound(raw: &str) -> AppResult<String> {
+    parse_since_bound("--created-since", raw)
+}
+
+/// Accept either a `YYYY-MM-DD` calendar date (mapped to the start-of-day
+/// boundary, consistent with `date_from_boundary`) or an ISO-8601 datetime
+/// (`2026-11-01T00:00:00Z` / `...-08:00`). Any other value is rejected by the
+/// flag name so the CLI can exit nonzero and print no rows.
+pub fn parse_since_bound(flag: &str, raw: &str) -> AppResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(AppError::from(
-            "Invalid --updated-since '': expected a YYYY-MM-DD date or an ISO-8601 datetime",
-        ));
+        return Err(AppError::from(format!(
+            "Invalid {flag} '': expected a YYYY-MM-DD date or an ISO-8601 datetime"
+        )));
     }
     // Date-only: use the bare date as a start-of-day boundary (it sorts at or
     // before any same-day ISO timestamp, and equals a bare-date stored value).
@@ -847,7 +862,7 @@ pub fn parse_updated_since_bound(raw: &str) -> AppResult<String> {
         return Ok(trimmed.to_string());
     }
     Err(AppError::from(format!(
-        "Invalid --updated-since '{trimmed}': expected a YYYY-MM-DD date or an ISO-8601 datetime \
+        "Invalid {flag} '{trimmed}': expected a YYYY-MM-DD date or an ISO-8601 datetime \
          (for example 2026-11-01 or 2026-11-01T00:00:00Z)"
     )))
 }
@@ -933,6 +948,12 @@ fn append_job_filters(
     // boundary) and bound as a param; only the static placeholder reaches SQL.
     if let Some(bound) = &filters.updated_since {
         sql.push_str(" AND j.updated_at >= ?");
+        values.push(Box::new(bound.clone()));
+    }
+    // Created_Since lower bound: `j.created_at >= ?`, same parameterized shape
+    // as updated_since. `created_at` is the discovery timestamp (`postingDate`).
+    if let Some(bound) = &filters.created_since {
+        sql.push_str(" AND j.created_at >= ?");
         values.push(Box::new(bound.clone()));
     }
     if filters.new_from_watch == Some(true) {
@@ -1706,6 +1727,10 @@ fn update_score_field<T: Clone>(field: &Option<Option<T>>) -> OptionalField<Opti
 
 use serde::Deserialize;
 
+/// Shared rejection for salary bounds that are negative or inverted.
+pub const SALARY_BOUNDS_MESSAGE: &str =
+    "Salary must use non-negative USD amounts with minimum no greater than maximum";
+
 fn score_input(updates: &UpdateJobInput) -> crate::company_scores::ScoreWriteInput {
     crate::company_scores::ScoreWriteInput {
         company_stability: update_score_field(&updates.company_stability),
@@ -1745,9 +1770,7 @@ pub(crate) fn job_update_would_change(
         || max.is_some_and(|n| n < 0)
         || matches!((min,max), (Some(a),Some(b)) if a > b)
     {
-        return Err(AppError::from(
-            "Salary must use non-negative USD amounts with minimum no greater than maximum",
-        ));
+        return Err(AppError::from(SALARY_BOUNDS_MESSAGE));
     }
     if let Some(name) = &updates.company_name {
         if name.trim().is_empty() {
@@ -1945,9 +1968,7 @@ fn update_job_inner(
         || salary_max.is_some_and(|value| value < 0)
         || matches!((salary_min, salary_max), (Some(minimum), Some(maximum)) if minimum > maximum)
     {
-        return Err(AppError::from(
-            "Salary must use non-negative USD amounts with minimum no greater than maximum",
-        ));
+        return Err(AppError::from(SALARY_BOUNDS_MESSAGE));
     }
     let appeal = match updates.appeal {
         Some(next) => {

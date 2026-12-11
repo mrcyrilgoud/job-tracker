@@ -30,9 +30,9 @@ use crate::jobs::service::{
     add_job_event, archive_job, create_job_from_url_with_careers, date_column, date_from_boundary,
     date_to_boundary, delete_jobs, dismiss_watch_job, get_job_by_id, get_job_detail,
     get_pipeline_counts, get_weekly_activity, job_cols, list_jobs, map_job,
-    parse_updated_since_bound, partition_statuses, reset_dismissed_watch_job, save_open_watch_job,
-    set_job_favorite, unarchive_job, update_job, validate_date_range, JobFilters, UpdateJobInput,
-    JOB_COL_COUNT,
+    parse_created_since_bound, parse_updated_since_bound, partition_statuses,
+    reset_dismissed_watch_job, save_open_watch_job, set_job_favorite, unarchive_job, update_job,
+    validate_date_range, JobFilters, UpdateJobInput, JOB_COL_COUNT,
 };
 use crate::models::{is_job_status, Job, JobDetail, JobListItem};
 use crate::runner::run_jobs_cycle_trigger;
@@ -527,6 +527,10 @@ pub fn handle_list(
         Some(raw) => Some(parse_updated_since_bound(raw)?),
         None => None,
     };
+    let created_since_bound = match args.created_since.as_deref() {
+        Some(raw) => Some(parse_created_since_bound(raw)?),
+        None => None,
+    };
 
     let field_in_domain = date_column(args.date_field.as_deref()).is_some();
     let (date_from_bound, date_to_bound) = if field_in_domain {
@@ -569,6 +573,7 @@ pub fn handle_list(
         min_company_stability: args.min_company_stability,
         min_employment_stability: args.min_employment_stability,
         updated_since: updated_since_bound,
+        created_since: created_since_bound,
         limit: args.limit,
     };
 
@@ -1794,8 +1799,16 @@ pub fn update_input_from_args(
         } else {
             args.employment_stability_rationale.clone().map(Some)
         },
-        salary_min: None,
-        salary_max: None,
+        salary_min: if args.clear_salary_min {
+            Some(None)
+        } else {
+            args.salary_min.map(Some)
+        },
+        salary_max: if args.clear_salary_max {
+            Some(None)
+        } else {
+            args.salary_max.map(Some)
+        },
         ..UpdateJobInput::default()
     }))
 }
@@ -2358,6 +2371,11 @@ fn scan_watch_rows<T>(
         sql.push_str(" AND j.updated_at >= ?");
         values.push(Box::new(bound));
     }
+    if let Some(raw) = args.created_since.as_deref() {
+        let bound = parse_created_since_bound(raw)?;
+        sql.push_str(" AND j.created_at >= ?");
+        values.push(Box::new(bound));
+    }
 
     if args.limit == Some(0) {
         return Ok(Vec::new());
@@ -2456,6 +2474,7 @@ pub async fn handle_watches(
                 search: None,
                 limit: None,
                 updated_since: None,
+                created_since: None,
                 full: false,
                 projection: crate::cli::args::ProjectionArgs {
                     fields: Vec::new(),
@@ -2547,6 +2566,7 @@ mod tests {
             min_company_stability: None,
             min_employment_stability: None,
             updated_since: None,
+            created_since: None,
             projection: crate::cli::args::ProjectionArgs {
                 fields: Vec::new(),
                 compact: false,
@@ -2592,6 +2612,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
             dry_run: false,
             continue_on_error: false,
             no_backup: false,
@@ -2951,6 +2975,7 @@ mod tests {
                 search: None,
                 limit: None,
                 updated_since: None,
+                created_since: None,
                 full: false,
                 projection: crate::cli::args::ProjectionArgs {
                     fields: Vec::new(),
@@ -3007,6 +3032,7 @@ mod tests {
                 search: None,
                 limit: None,
                 updated_since: None,
+                created_since: None,
                 full: false,
                 projection: crate::cli::args::ProjectionArgs {
                     fields: Vec::new(),
@@ -3304,6 +3330,7 @@ mod tests {
             search: None,
             limit: None,
             updated_since: None,
+            created_since: None,
             full: false,
             projection: crate::cli::args::ProjectionArgs {
                 fields: Vec::new(),
@@ -3333,6 +3360,319 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Invalid --updated-since"));
+    }
+
+    fn watch_args() -> WatchListArgs {
+        WatchListArgs {
+            new_only: false,
+            dismissed: false,
+            all: true,
+            provider: None,
+            company: None,
+            search: None,
+            limit: None,
+            updated_since: None,
+            created_since: None,
+            full: false,
+            projection: crate::cli::args::ProjectionArgs {
+                fields: Vec::new(),
+                compact: false,
+            },
+        }
+    }
+
+    #[test]
+    fn created_since_filters_list_and_watches_and_rejects_garbage() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let company_id = create_id();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, 'Acme', ?2, ?2)",
+            params![company_id, now_iso()],
+        )
+        .unwrap();
+        // Same updated_at (a later sync touch) and different created_at, so
+        // --updated-since would keep every row while --created-since keeps the
+        // ones discovered on or after the bound. Pipeline rows stay out of the
+        // watch list; watch rows stay out of the default pipeline list.
+        let rows = [
+            (
+                "pipe-old",
+                "2026-10-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "manual",
+                0,
+                None,
+            ),
+            (
+                "pipe-bound",
+                "2026-11-01T08:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "manual",
+                0,
+                None,
+            ),
+            (
+                "pipe-new",
+                "2026-11-20T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "manual",
+                0,
+                None,
+            ),
+            (
+                "watch-old",
+                "2026-10-01T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "greenhouse",
+                1,
+                Some("new"),
+            ),
+            (
+                "watch-bound",
+                "2026-11-01T08:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "greenhouse",
+                1,
+                Some("new"),
+            ),
+            (
+                "watch-new",
+                "2026-11-20T00:00:00Z",
+                "2026-12-01T00:00:00Z",
+                "greenhouse",
+                1,
+                Some("new"),
+            ),
+        ];
+        for (slug, created, updated, source, is_new, disposition) in rows {
+            conn.execute(
+                r#"INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                    posting_state, source, is_new_from_watch, watch_disposition,
+                    missing_from_sync_count, is_favorite, created_at, updated_at)
+                   VALUES (?1, ?2, ?3, ?4, ?4, 'wishlist', 'active', ?5, ?6, ?7, 0, 0, ?8, ?9)"#,
+                params![
+                    create_id(),
+                    company_id,
+                    slug,
+                    format!("https://example.com/jobs/{slug}"),
+                    source,
+                    is_new,
+                    disposition,
+                    created,
+                    updated
+                ],
+            )
+            .unwrap();
+        }
+
+        let date_bound = crate::jobs::service::parse_created_since_bound("2026-11-01").unwrap();
+        assert_eq!(date_bound, "2026-11-01");
+        let (sql, _values) = crate::jobs::service::job_filter_sql(&JobFilters {
+            created_since: Some(date_bound.clone()),
+            is_archived: Some(false),
+            ..JobFilters::default()
+        });
+        assert!(
+            sql.contains("j.created_at >= ?"),
+            "created_since must use an index-friendly predicate, got {sql}"
+        );
+        let filtered = list_jobs(
+            &conn,
+            JobFilters {
+                created_since: Some(date_bound),
+                is_archived: Some(false),
+                ..JobFilters::default()
+            },
+        )
+        .unwrap();
+        let mut titles: Vec<&str> = filtered
+            .iter()
+            .map(|item| item.job.title.as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["pipe-bound", "pipe-new"]);
+
+        let exact = list_jobs(
+            &conn,
+            JobFilters {
+                created_since: Some(
+                    crate::jobs::service::parse_created_since_bound("2026-11-01T08:00:00Z")
+                        .unwrap(),
+                ),
+                is_archived: Some(false),
+                ..JobFilters::default()
+            },
+        )
+        .unwrap();
+        let mut exact_titles: Vec<&str> =
+            exact.iter().map(|item| item.job.title.as_str()).collect();
+        exact_titles.sort_unstable();
+        assert_eq!(exact_titles, vec!["pipe-bound", "pipe-new"]);
+        assert!(
+            crate::jobs::service::parse_created_since_bound("2026-11-01T00:00:00-08:00").is_ok()
+        );
+
+        let before_bound = list_jobs(
+            &conn,
+            JobFilters {
+                created_since: Some(
+                    crate::jobs::service::parse_created_since_bound("2026-11-01T08:00:01Z")
+                        .unwrap(),
+                ),
+                is_archived: Some(false),
+                ..JobFilters::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            before_bound
+                .iter()
+                .map(|item| item.job.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pipe-new"]
+        );
+
+        let paths = DataPaths::from_data_dir(std::path::PathBuf::from("/nonexistent/jt-created"));
+        let garbage = handle_list(
+            &conn,
+            &paths,
+            ListArgs {
+                created_since: Some("not-a-date".to_string()),
+                ..empty_list_args()
+            },
+            true,
+        );
+        assert!(garbage
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid --created-since"));
+
+        let watched = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                new_only: true,
+                created_since: Some("2026-11-01".to_string()),
+                all: false,
+                ..watch_args()
+            },
+        )
+        .unwrap();
+        let mut watched_titles: Vec<&str> =
+            watched.iter().map(|item| item.job.title.as_str()).collect();
+        watched_titles.sort_unstable();
+        assert_eq!(watched_titles, vec!["watch-bound", "watch-new"]);
+
+        let touched = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                updated_since: Some("2026-12-01".to_string()),
+                ..watch_args()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            touched.len(),
+            3,
+            "a shared sync touch keeps every watch row under --updated-since"
+        );
+
+        let watch_garbage = load_watch_positions(
+            &conn,
+            WatchListArgs {
+                created_since: Some("whenever".to_string()),
+                ..watch_args()
+            },
+        );
+        assert!(watch_garbage
+            .unwrap_err()
+            .to_string()
+            .contains("Invalid --created-since"));
+    }
+
+    #[test]
+    fn fields_expose_posting_date_and_last_check_status_without_changing_compact() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let company_id = create_id();
+        let job_id = create_id();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES (?1, 'Acme', ?2, ?2)",
+            params![company_id, now_iso()],
+        )
+        .unwrap();
+        conn.execute(
+            r#"INSERT INTO jobs (id, company_id, title, url, canonical_url, status,
+                posting_state, last_checked_at, last_check_result, source,
+                is_new_from_watch, missing_from_sync_count, is_favorite, created_at, updated_at)
+               VALUES (?1, ?2, 'Role', 'https://example.com/jobs/role',
+               'https://example.com/jobs/role', 'wishlist', 'active',
+               '2026-11-03T00:00:00Z', 'inactive: posting returned HTTP 404', 'manual',
+               0, 0, 0, '2026-11-02T15:04:05Z', '2026-11-03T00:00:00Z')"#,
+            params![job_id, company_id],
+        )
+        .unwrap();
+
+        let projection = crate::cli::read::ReadProjection::new(
+            &[
+                "postingDate".to_string(),
+                "lastCheckStatus".to_string(),
+                "lastCheckResult".to_string(),
+                "postingState".to_string(),
+                "lastCheckedAt".to_string(),
+            ],
+            false,
+        )
+        .unwrap();
+        let listed = projection
+            .list(
+                &conn,
+                &JobFilters {
+                    is_archived: Some(false),
+                    ..JobFilters::default()
+                },
+            )
+            .unwrap();
+        let row = &listed.as_array().unwrap()[0];
+        assert_eq!(row["postingDate"], "2026-11-02T15:04:05Z");
+        assert_eq!(row["lastCheckStatus"], "inactive");
+        assert_eq!(
+            row["lastCheckResult"],
+            "inactive: posting returned HTTP 404"
+        );
+        assert_eq!(row["postingState"], "active");
+        assert_eq!(row["lastCheckedAt"], "2026-11-03T00:00:00Z");
+
+        let detail = projection.detail(&conn, &job_id).unwrap();
+        assert_eq!(detail["postingDate"], row["postingDate"]);
+        assert_eq!(detail["lastCheckStatus"], "inactive");
+
+        let alias = crate::cli::read::ReadProjection::new(
+            &["posting_date".to_string(), "last_check_status".to_string()],
+            false,
+        )
+        .unwrap();
+        let aliased = alias.detail(&conn, &job_id).unwrap();
+        assert_eq!(aliased["postingDate"], "2026-11-02T15:04:05Z");
+        assert_eq!(aliased["lastCheckStatus"], "inactive");
+
+        let compact = crate::cli::read::ReadProjection::new(&[], false).unwrap();
+        let compact_row = &compact
+            .list(
+                &conn,
+                &JobFilters {
+                    is_archived: Some(false),
+                    ..JobFilters::default()
+                },
+            )
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .clone();
+        assert!(compact_row.get("postingDate").is_none());
+        assert!(compact_row.get("lastCheckStatus").is_none());
+        assert!(compact_row.get("lastCheckResult").is_none());
+        assert!(compact_row.get("notes").is_none());
     }
 
     #[test]
@@ -3393,6 +3733,7 @@ mod tests {
                     search: Some(search_term.to_string()),
                     limit: Some(1),
                     updated_since: None,
+                    created_since: None,
                     full: false,
                     projection: crate::cli::args::ProjectionArgs {
                         fields: Vec::new(),
@@ -3416,6 +3757,7 @@ mod tests {
                 search: Some("no matching posting".to_string()),
                 limit: None,
                 updated_since: None,
+                created_since: None,
                 full: false,
                 projection: crate::cli::args::ProjectionArgs {
                     fields: Vec::new(),
@@ -3515,6 +3857,7 @@ mod tests {
             search: None,
             limit,
             updated_since: None,
+            created_since: None,
             full: false,
             projection: crate::cli::args::ProjectionArgs {
                 fields: vec![],
