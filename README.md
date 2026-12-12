@@ -177,8 +177,11 @@ jt watches list --search "distributed systems" --new-only --json
 jt list --json --compact                          # flat rows: id, companyName, title, status, canonicalUrl, scores, updatedAt
 jt list --json --fields id,canonicalUrl,status,updatedAt
 jt list --json --updated-since 2026-11-01         # only jobs with updatedAt >= bound (date or ISO-8601)
+jt list --json --created-since 2026-11-01         # only jobs discovered on/after the bound (createdAt)
+jt list --json --fields id,postingDate,lastCheckStatus,salaryMin,salaryMax
 jt get <job_id_or_url> --json --compact
 jt watches list --new-only --json                 # compact by default
+jt watches list --new-only --json --created-since 2026-11-01
 jt watches list --new-only --json --full          # legacy nested payload
 
 # Pipeline overview
@@ -233,6 +236,10 @@ jt update <job_id> --clear-appeal --json
 # Application ease: 1 = hardest to apply, 5 = easiest. Blank means unscored.
 jt update <job_id> --application-ease 5 --json
 jt update <job_id> --clear-application-ease --json
+
+# Annual USD salary bounds. Omit a flag to leave it unchanged; JSON null clears it in jt apply.
+jt update <job_id> --salary-min 120000 --salary-max 180000 --json
+jt update <job_id> --clear-salary-min --clear-salary-max --json
 
 # ATS Watch triage
 jt watches list --new-only --json

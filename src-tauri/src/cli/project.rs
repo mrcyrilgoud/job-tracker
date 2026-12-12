@@ -110,6 +110,12 @@ pub fn canonical_field_name(raw: &str) -> Option<&'static str> {
         "postingState" | "posting_state" => Some("postingState"),
         "lastCheckedAt" | "last_checked_at" => Some("lastCheckedAt"),
         "lastCheckResult" | "last_check_result" => Some("lastCheckResult"),
+        // Concise outcome of `last_check_result` (`active` / `inactive` /
+        // `unknown`, or the text before the first colon). Not a stored column.
+        "lastCheckStatus" | "last_check_status" => Some("lastCheckStatus"),
+        // Discovery time. The jobs table stores this as `created_at`;
+        // `--date-field postingDate` filters that same column.
+        "postingDate" | "posting_date" => Some("postingDate"),
         "isFavorite" | "is_favorite" => Some("isFavorite"),
         "isNewFromWatch" | "is_new_from_watch" => Some("isNewFromWatch"),
         "watchDisposition" | "watch_disposition" => Some("watchDisposition"),
@@ -140,7 +146,50 @@ pub fn flatten_list_item(item: &JobListItem) -> AppResult<Map<String, Value>> {
             flat.insert("companyName".into(), name);
         }
     }
+    let posting_date = flat.get("createdAt").cloned().unwrap_or(Value::Null);
+    flat.insert("postingDate".into(), posting_date);
+    let status = last_check_status(flat.get("lastCheckResult").and_then(Value::as_str));
+    flat.insert(
+        "lastCheckStatus".into(),
+        status.map(Value::String).unwrap_or(Value::Null),
+    );
     Ok(flat)
+}
+
+/// Concise check outcome from `jobs.last_check_result`.
+///
+/// Stored values are plain strings of the form `{state}: {detail}`
+/// (`active`, `inactive`, or `unknown`), not a JSON blob. A JSON object with
+/// a string `status` field is accepted if one is ever stored. The full
+/// `lastCheckResult` text is unchanged.
+pub fn last_check_status(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(status) = json_status_field(raw) {
+        return Some(status);
+    }
+    let head = raw.split_once(':').map(|(head, _)| head).unwrap_or(raw);
+    let head = head.trim();
+    if head.is_empty() {
+        None
+    } else {
+        Some(head.to_ascii_lowercase())
+    }
+}
+
+fn json_status_field(raw: &str) -> Option<String> {
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let status = value.get("status")?.as_str()?.trim();
+    if status.is_empty() {
+        None
+    } else {
+        Some(status.to_ascii_lowercase())
+    }
 }
 
 /// Flatten a `JobDetail` into a single object: all `job` keys, `companyName`,
@@ -340,6 +389,68 @@ mod tests {
         let reversed = project_fields(&flat, &["id".to_string(), "title".to_string()]).unwrap();
         let serialized = serde_json::to_string(&reversed).unwrap();
         assert!(serialized.find("\"id\"").unwrap() < serialized.find("\"title\"").unwrap());
+    }
+
+    #[test]
+    fn posting_date_and_last_check_status_project_from_stored_columns() {
+        let mut job = sample_job();
+        job.created_at = "2026-11-02T15:04:05Z".to_string();
+        job.last_check_result = Some("inactive: posting returned HTTP 404".to_string());
+        let item = JobListItem {
+            job,
+            company_name: "Acme".to_string(),
+        };
+        let flat = flatten_list_item(&item).unwrap();
+        let projected = project_fields(
+            &flat,
+            &[
+                "posting_date".to_string(),
+                "job.postingDate".to_string(),
+                "last_check_status".to_string(),
+                "lastCheckResult".to_string(),
+                "postingState".to_string(),
+            ],
+        )
+        .unwrap();
+        let obj = projected.as_object().unwrap();
+        assert_eq!(obj.get("postingDate").unwrap(), "2026-11-02T15:04:05Z");
+        assert_eq!(obj.get("lastCheckStatus").unwrap(), "inactive");
+        assert_eq!(
+            obj.get("lastCheckResult").unwrap(),
+            "inactive: posting returned HTTP 404"
+        );
+        assert_eq!(obj.get("postingState").unwrap(), "active");
+        // Aliases collapse to one key.
+        assert_eq!(obj.len(), 4);
+
+        assert_eq!(
+            last_check_status(Some("active: listed on Greenhouse board")),
+            Some("active".to_string())
+        );
+        assert_eq!(
+            last_check_status(Some("Unknown: timed out")),
+            Some("unknown".to_string())
+        );
+        assert_eq!(
+            last_check_status(Some(
+                r#"{"status":"Closed","httpStatus":404,"reason":"gone","classification":"inactive"}"#
+            )),
+            Some("closed".to_string())
+        );
+        assert_eq!(
+            last_check_status(Some("still-open")),
+            Some("still-open".to_string())
+        );
+        assert_eq!(last_check_status(None), None);
+        assert_eq!(last_check_status(Some("   ")), None);
+
+        let compact = CliJobCompact::from_list_item(&item, false);
+        let compact_obj = serde_json::to_value(&compact).unwrap();
+        assert!(!compact_obj.as_object().unwrap().contains_key("postingDate"));
+        assert!(!compact_obj
+            .as_object()
+            .unwrap()
+            .contains_key("lastCheckStatus"));
     }
 
     #[test]

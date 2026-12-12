@@ -190,6 +190,7 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
                 min_company_stability: None,
                 min_employment_stability: None,
                 updated_since: None,
+                created_since: None,
                 projection: args::ProjectionArgs {
                     fields: Vec::new(),
                     compact: false,
@@ -380,6 +381,7 @@ mod tests {
         assert!(watches_help.contains("--full"));
         assert!(watches_help.contains("--compact"));
         assert!(watches_help.contains("--updated-since"));
+        assert!(watches_help.contains("--created-since"));
         assert!(watches_help.contains("watchDisposition"));
     }
 
@@ -923,6 +925,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
         };
         handlers::handle_update(&conn, &paths, update_args, true, true).unwrap();
 
@@ -1010,6 +1016,7 @@ mod tests {
             min_company_stability: None,
             min_employment_stability: None,
             updated_since: None,
+            created_since: None,
             projection: ProjectionArgs {
                 fields: Vec::new(),
                 compact: false,
@@ -1070,6 +1077,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
         };
         handlers::handle_update(&conn, &paths, set_appeal, true, true).unwrap();
         let scored = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1130,6 +1141,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
         };
         handlers::handle_update(&conn, &paths, clear_appeal, true, true).unwrap();
         let cleared = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1172,6 +1187,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
         };
         handlers::handle_update(&conn, &paths, set_ease, true, true).unwrap();
         let eased = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1226,6 +1245,10 @@ mod tests {
             clear_company_stability_rationale: false,
             employment_stability_rationale: None,
             clear_employment_stability_rationale: false,
+            salary_min: None,
+            salary_max: None,
+            clear_salary_min: false,
+            clear_salary_max: false,
         };
         handlers::handle_update(&conn, &paths, clear_ease, true, true).unwrap();
         let ease_cleared = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1504,6 +1527,10 @@ mod tests {
                 clear_company_stability_rationale: false,
                 employment_stability_rationale: None,
                 clear_employment_stability_rationale: false,
+                salary_min: None,
+                salary_max: None,
+                clear_salary_min: false,
+                clear_salary_max: false,
             },
             true,
             true,
@@ -1533,6 +1560,157 @@ mod tests {
         let mut full = vec!["job-tracker"];
         full.extend_from_slice(argv);
         Cli::try_parse_from(full).unwrap().command.unwrap()
+    }
+
+    #[test]
+    fn parses_created_since_and_salary_flags() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "list",
+            "--created-since",
+            "2026-11-01T08:00:00Z",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::List(args)) => {
+                assert_eq!(args.created_since.as_deref(), Some("2026-11-01T08:00:00Z"));
+            }
+            _ => panic!("Expected List command"),
+        }
+        let watches = Cli::try_parse_from([
+            "job-tracker",
+            "watches",
+            "list",
+            "--new-only",
+            "--created-since",
+            "2026-11-01",
+        ])
+        .unwrap();
+        match watches.command {
+            Some(Commands::Watches(WatchesArgs {
+                command: Some(WatchCommands::List(args)),
+            })) => {
+                assert!(args.new_only);
+                assert_eq!(args.created_since.as_deref(), Some("2026-11-01"));
+            }
+            _ => panic!("Expected watches list command"),
+        }
+        let update = update_args(&["job-1", "--salary-min", "120000", "--salary-max", "180000"]);
+        assert_eq!(update.salary_min, Some(120000));
+        assert_eq!(update.salary_max, Some(180000));
+        assert!(!update.favorite);
+        assert!(
+            Cli::try_parse_from(["job-tracker", "update", "job-1", "--salary-min", "-5",]).is_err()
+        );
+        assert!(Cli::try_parse_from([
+            "job-tracker",
+            "update",
+            "job-1",
+            "--salary-min",
+            "10",
+            "--clear-salary-min",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn update_and_apply_round_trip_salary_bounds() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp_dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        migrate::migrate(&conn).unwrap();
+        let job_id = insert_job(&conn, "https://example.com/jobs/comp", "Comp role");
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--salary-min", "100000", "--salary-max", "150000"]),
+            true,
+            true,
+        )
+        .unwrap();
+        let saved = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.salary_min, Some(100000));
+        assert_eq!(saved.salary_max, Some(150000));
+        assert!(!saved.is_favorite);
+
+        let projection = crate::cli::read::ReadProjection::new(
+            &[
+                "id".to_string(),
+                "salaryMin".to_string(),
+                "salaryMax".to_string(),
+            ],
+            false,
+        )
+        .unwrap();
+        let listed = projection
+            .list(
+                &conn,
+                &crate::jobs::service::JobFilters {
+                    is_archived: Some(false),
+                    ..crate::jobs::service::JobFilters::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(listed[0]["salaryMin"], 100000);
+        assert_eq!(listed[0]["salaryMax"], 150000);
+
+        let inverted = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--salary-min", "200000", "--salary-max", "100000"]),
+            true,
+            true,
+        );
+        assert!(inverted
+            .unwrap_err()
+            .to_string()
+            .contains("Salary must use non-negative"));
+        let unchanged = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.salary_min, Some(100000));
+        assert_eq!(unchanged.salary_max, Some(150000));
+
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &format!(r#"{{"id":"{job_id}","salary_min":180000,"salaryMax":null}}"#),
+            &ApplyArgs {
+                file: PathBuf::from("-"),
+                dry_run: false,
+                continue_on_error: false,
+                no_backup: true,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let applied = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(applied.salary_min, Some(180000));
+        assert_eq!(applied.salary_max, None);
+        assert!(!applied.is_favorite);
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--clear-salary-min"]),
+            true,
+            true,
+        )
+        .unwrap();
+        let cleared = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared.salary_min, None);
+        assert_eq!(cleared.salary_max, None);
+        assert!(!cleared.is_favorite);
     }
 
     fn update_args(argv: &[&str]) -> UpdateArgs {
