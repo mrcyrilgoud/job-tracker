@@ -16,6 +16,16 @@ pub fn parse_company_stability(raw: &str) -> Result<i64, String> {
     }
 }
 
+/// Non-negative integer salary bound. Signs, whitespace, decimals, and empty
+/// values use the same message as a min/max inversion in `update_job`.
+pub fn parse_salary_bound(raw: &str) -> Result<i64, String> {
+    if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(crate::jobs::service::SALARY_BOUNDS_MESSAGE.to_string());
+    }
+    raw.parse::<i64>()
+        .map_err(|_| crate::jobs::service::SALARY_BOUNDS_MESSAGE.to_string())
+}
+
 /// Strict value parser for employment stability flags. It deliberately has the
 /// same grammar as [`parse_company_stability`] but keeps the employment scale's
 /// exact boundary error for CLI and filter callers.
@@ -312,6 +322,13 @@ pub struct ListArgs {
     )]
     pub updated_since: Option<String>,
 
+    #[arg(
+        long,
+        value_name = "ISO",
+        help = "Only jobs with createdAt (postingDate) >= ISO date or datetime (YYYY-MM-DD or full ISO-8601). Ignores later sync touches"
+    )]
+    pub created_since: Option<String>,
+
     #[command(flatten)]
     pub projection: ProjectionArgs,
 }
@@ -529,6 +546,38 @@ pub struct UpdateArgs {
     pub clear_employment_stability_rationale: bool,
 
     #[arg(
+        long,
+        value_name = "INT",
+        conflicts_with = "clear_salary_min",
+        value_parser = parse_salary_bound,
+        help = "Annual USD salary minimum (non-negative integer). Stored on this job"
+    )]
+    pub salary_min: Option<i64>,
+
+    #[arg(
+        long,
+        conflicts_with = "salary_min",
+        help = "Clear the annual salary minimum"
+    )]
+    pub clear_salary_min: bool,
+
+    #[arg(
+        long,
+        value_name = "INT",
+        conflicts_with = "clear_salary_max",
+        value_parser = parse_salary_bound,
+        help = "Annual USD salary maximum (non-negative integer). Stored on this job"
+    )]
+    pub salary_max: Option<i64>,
+
+    #[arg(
+        long,
+        conflicts_with = "salary_max",
+        help = "Clear the annual salary maximum"
+    )]
+    pub clear_salary_max: bool,
+
+    #[arg(
         long = "dry-run",
         help = "Plan the batch without writing (two or more targets)"
     )]
@@ -707,6 +756,13 @@ pub struct WatchListArgs {
         help = "Only watch positions with updatedAt >= ISO date or datetime (YYYY-MM-DD or full ISO-8601)"
     )]
     pub updated_since: Option<String>,
+
+    #[arg(
+        long,
+        value_name = "ISO",
+        help = "Only watch positions discovered at or after this ISO date or datetime (createdAt / postingDate). Does not match later sync touches"
+    )]
+    pub created_since: Option<String>,
 
     #[arg(
         long,

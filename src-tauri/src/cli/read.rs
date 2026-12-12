@@ -43,6 +43,11 @@ impl ReadProjection {
                 "companyStability" => "c.company_stability".into(),
                 "employmentStability" => "c.employment_stability".into(),
                 "events" | "attached" => "NULL".into(),
+                // postingDate is the discovery timestamp stored in created_at.
+                "postingDate" => "j.created_at".into(),
+                // Derived in `map` from the stored `{state}: {detail}` string
+                // so the JSON payload is the status, not the full result.
+                "lastCheckStatus" => "j.last_check_result".into(),
                 name => {
                     // All other keys correspond to allowlisted Job columns.
                     let column = crate::jobs::service::JOB_COLUMNS
@@ -60,7 +65,7 @@ impl ReadProjection {
         let mut object = Map::new();
         for (index, name) in self.fields.iter().enumerate() {
             use rusqlite::types::ValueRef;
-            let value = match row.get_ref(index)? {
+            let mut value = match row.get_ref(index)? {
                 ValueRef::Null if self.compact_watch && *name == "watchDisposition" => {
                     Value::String(String::new())
                 }
@@ -79,6 +84,11 @@ impl ReadProjection {
                     ))
                 }
             };
+            if *name == "lastCheckStatus" {
+                value = super::project::last_check_status(value.as_str())
+                    .map(Value::String)
+                    .unwrap_or(Value::Null);
+            }
             object.insert((*name).into(), value);
         }
         Ok(Value::Object(object))

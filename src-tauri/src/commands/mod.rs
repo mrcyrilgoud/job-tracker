@@ -40,10 +40,10 @@ use crate::jobs::service::{
     delete_jobs as delete_jobs_service, dismiss_watch_job, get_job_detail, get_location_settings,
     get_pipeline_counts, get_watch_role_keywords as service_get_keywords, get_weekly_activity,
     list_job_ids, list_jobs, list_jobs_page, list_watch_roles_page, partition_statuses,
-    reset_dismissed_watch_job, resolve_title_from_url, save_open_watch_job,
-    set_job_favorite, set_location_settings, set_watch_role_keywords as service_set_keywords,
-    toggle_job_favorite, unarchive_job, unarchive_jobs as unarchive_jobs_service, update_job,
-    validate_date_range, JobFilters, LocationSettings, UpdateJobInput, WatchRoleFilters,
+    reset_dismissed_watch_job, resolve_title_from_url, save_open_watch_job, set_job_favorite,
+    set_location_settings, set_watch_role_keywords as service_set_keywords, toggle_job_favorite,
+    unarchive_job, unarchive_jobs as unarchive_jobs_service, update_job, validate_date_range,
+    JobFilters, LocationSettings, UpdateJobInput, WatchRoleFilters,
 };
 use crate::models::{
     checked_company_stability, checked_employment_stability, Job, JobListPageCursor, JobListSort,
@@ -174,8 +174,9 @@ impl ListJobsArgs {
             is_archived: self.is_archived,
             min_company_stability,
             min_employment_stability,
-            // CLI-only `--updated-since`; the IPC/Jobs page does not use it.
+            // CLI-only `--updated-since` / `--created-since`; the IPC/Jobs page does not use them.
             updated_since: None,
+            created_since: None,
             limit: self.limit,
         })
     }

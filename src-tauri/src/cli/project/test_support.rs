@@ -75,6 +75,13 @@ pub fn flatten_list_item(item: &JobListItem) -> AppResult<Map<String, Value>> {
             flat.insert("companyName".into(), name);
         }
     }
+    let posting_date = flat.get("createdAt").cloned().unwrap_or(Value::Null);
+    flat.insert("postingDate".into(), posting_date);
+    let status = super::last_check_status(flat.get("lastCheckResult").and_then(Value::as_str));
+    flat.insert(
+        "lastCheckStatus".into(),
+        status.map(Value::String).unwrap_or(Value::Null),
+    );
     Ok(flat)
 }
 

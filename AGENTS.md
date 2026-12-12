@@ -51,6 +51,7 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Compact list (prefer this) | `jt list --json --compact` |
 | Pick fields | `jt list --json --fields id,canonicalUrl,status,updatedAt` |
 | Incremental sync | `jt list --json --updated-since 2026-11-01` |
+| New discoveries only | `jt watches list --new-only --json --created-since 2026-11-01` |
 | Search / de-dupe | `jt list --search "Stripe" --json` |
 | URL already tracked? | `jt exists "<url>" --json` |
 | Filter status | `jt list --status wishlist --json` |
@@ -96,6 +97,8 @@ Only the newest CLI pre-write backup is kept: after a new `<data_dir>/backups/jo
 - `--compact` emits a flat object per row with exactly `id`, `companyName`, `title`, `status`, `canonicalUrl`, `appeal`, `applicationEase`, `companyStability`, `employmentStability`, `updatedAt` (watches list also adds `watchDisposition` and `source`). It drops `notes`, `description`, `lastCheckResult`, and the raw `url` (ask for it with `--fields url` if needed). Null scores stay as JSON `null`. Compact / `--fields` JSON is minified (one line); unflagged JSON stays pretty-printed.
 - `--fields a,b,c` emits only those keys (camelCase; aliases `company`, snake_case, and `job.<name>` are accepted). An unknown name exits nonzero and names it. `--fields` wins over `--compact`. On `jt get`, `events` and `attached` are available as field names but are omitted unless requested.
 - `--updated-since <ISO>` (on `jt list` and `jt watches list`) keeps only rows with `updatedAt >= bound`, where `<ISO>` is a `YYYY-MM-DD` date or a full ISO-8601 datetime. Invalid values exit nonzero with no rows. It ANDs with the other filters. `updatedAt` only moves when a user-visible field changes (the hourly sync and posting re-checks no longer stamp unchanged jobs), so it is a usable "changed since" cursor.
+- `--created-since <ISO>` (on `jt list` and `jt watches list`) uses the same date and ISO-8601 grammar and rejects invalid strings with a non-zero exit and no rows. It keeps rows with `createdAt >= bound` (`j.created_at >= ?`). That timestamp is the posting discovery time (`postingDate`). Use it for `jt watches list --new-only` when a sync touch would make `--updated-since` return discoveries you already triaged. It ANDs with the other filters, including `--updated-since`.
+- `--fields` also accepts `postingDate` (`posting_date`, `job.postingDate`), which is `created_at`, and `lastCheckStatus` (`last_check_status`). `lastCheckStatus` is the concise outcome of `last_check_result` (the text before the first `:`, lowercased, such as `active`, `inactive`, or `unknown`; a JSON object uses its `status` string). `postingState`, `lastCheckedAt`, and `lastCheckResult` are unchanged. Compact presets do not add these keys. `salaryMin` and `salaryMax` are readable the same way.
 - **`jt watches list --json` is now compact by default** (Compact_Preset plus `watchDisposition` / `source`). Pass `--full` to restore the old nested `JobListItem` payload; `--full` conflicts with `--compact` / `--fields`.
 - Flags apply to `--json` only; table output is unchanged. `jt list | head` and other early-closed pipes now exit 0 instead of panicking.
 - For a quick "is this posting already tracked?" check use `jt exists <url>` (above); use `jt get <url> --json` to resolve a full record by canonical URL, id, id prefix, or URL substring.
@@ -105,6 +108,8 @@ Only the newest CLI pre-write backup is kept: after a new `<data_dir>/backups/jo
 Do **not** pass `-f` / `--favorite`, and do not put `"favorite": true` in JSONL, unless the human explicitly asked to favorite. Prefer leaving favorites for manual UI use. A batch status or score update leaves `is_favorite` unchanged.
 
 Application ease is a per-job score for how easy that posting is to apply to: `jt update <id> --application-ease 1..5 --json`. `5` is easiest. Omit the flag to leave the stored score unchanged. `--clear-application-ease` sets it back to null. `jt get` and `jt list --json` return it as `applicationEase` (`null` when unscored). It does not favorite the job.
+
+Salary bounds are per-job annual USD integers on `jobs.salary_min` and `jobs.salary_max`: `jt update <id> --salary-min 120000 --salary-max 180000 --json`. Omit a flag to leave that bound unchanged. `--clear-salary-min` and `--clear-salary-max` set that bound back to null. Values must be non-negative, and the minimum must not exceed the maximum (including a bound already stored). `jt apply` accepts `salaryMin` / `salary_min` and `salaryMax` / `salary_max`; JSON `null` clears that bound. An omitted key leaves it unchanged. These writes do not favorite the job. Read them back with `jt list --json --fields id,salaryMin,salaryMax` or `jt get <id> --json --fields salaryMin,salaryMax`.
 
 Company stability is a company-wide score for whether the employer can keep operating: `jt update <id> --company-stability 1..5 --json`. `1` is least stable and `5` is most stable; any other value is rejected. The value applies to every job at that company, including archived and closed jobs. Omit the flag to leave it unchanged. `--clear-company-stability` clears the company score and all of its metadata. `--company-stability-rationale <text>` sets trimmed rationale; `--clear-company-stability-rationale` clears only that rationale while keeping the score. `jt list --min-company-stability <1..5> --json` returns only jobs whose company score is at least the threshold; unscored companies are excluded while the filter is set.
 
@@ -125,3 +130,11 @@ On ordinary non-JSON, non-quiet commands, each unreported `Backfill_Conflict` is
 - The GUI uses Tauri `invoke` (`desktop/src/lib/api.ts`). Agents may interact with the Tauri WebView to test UI behavior and appearance; use the CLI for pipeline automation.
 
 Handlers live in `src-tauri/src/cli/` and call the same services as Tauri IPC, so CLI mutations also refresh the CSV mirror.
+
+## Cursor Cloud specific instructions
+
+Cloud agents run this repo on Linux. The environment install provides Tauri’s WebKitGTK packages and a Rust stable new enough to compile `src-tauri/Cargo.lock`. The default image’s Rust 1.83 stops on `edition2024` (for example `serde_spanned` 1.1.1). `Cargo.toml` `rust-version` is only a minimum and is older than what the lockfile needs.
+
+- UI: `npm run tauri:dev` (needs a display). A browser tab at `http://localhost:1420/` only shows the “Open the desktop app” notice. Set `DISPLAY` and start a session bus with `dbus-launch` before the GUI. If the WebKit window is blank and the log mentions DRI3, set `WEBKIT_DISABLE_DMABUF_RENDERER=1`.
+- CLI: `npm run cli -- --data-dir <dir> <command> --json`. Debug builds use repo `data/` when that directory exists. Packaged `jt`, the LaunchAgent, and `~/Library/Application Support/com.jobtracker.local` are macOS-only.
+- Checks: `npm test`, `npm run test:desktop`, `npm run desktop:build`. On Node 22 / ICU 78, three Vitest assertions fail because `formatAnnualSalaryRange` renders `$120.0k` where the tests expect `$120k` (`maximumFractionDigits: 1` keeps a trailing zero). Rust tests and the Vite production build are the compile signal.

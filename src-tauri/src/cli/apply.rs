@@ -18,7 +18,7 @@
 use serde_json::{Map, Value};
 
 use crate::error::{AppError, AppResult};
-use crate::jobs::service::UpdateJobInput;
+use crate::jobs::service::{UpdateJobInput, SALARY_BOUNDS_MESSAGE};
 use crate::models::{
     checked_appeal, checked_application_ease, checked_company_stability,
     checked_employment_stability, is_job_status, APPEAL_RANGE_MESSAGE,
@@ -70,6 +70,8 @@ pub struct ApplyRow {
     pub unarchive: Option<bool>,
     pub favorite: Option<bool>,
     pub unfavorite: Option<bool>,
+    pub salary_min: FieldUpdate<i64>,
+    pub salary_max: FieldUpdate<i64>,
 }
 
 /// `Omitted` leaves the column unchanged. `Clear` is JSON `null` and becomes
@@ -285,8 +287,8 @@ pub fn input_from_apply_row(
             &row.employment_stability_rationale,
             row.clear_employment_stability_rationale,
         ),
-        salary_min: None,
-        salary_max: None,
+        salary_min: salary_update(&row.salary_min),
+        salary_max: salary_update(&row.salary_max),
         ..UpdateJobInput::default()
     }))
 }
@@ -299,6 +301,14 @@ fn text_update(value: &FieldUpdate<String>, clear: Option<bool>) -> Option<Optio
         FieldUpdate::Omitted => None,
         FieldUpdate::Clear => Some(None),
         FieldUpdate::Set(text) => Some(Some(text.clone())),
+    }
+}
+
+fn salary_update(value: &FieldUpdate<i64>) -> Option<Option<i64>> {
+    match value {
+        FieldUpdate::Omitted => None,
+        FieldUpdate::Clear => Some(None),
+        FieldUpdate::Set(amount) => Some(Some(*amount)),
     }
 }
 
@@ -343,6 +353,8 @@ enum Key {
     Unarchive,
     Favorite,
     Unfavorite,
+    SalaryMin,
+    SalaryMax,
 }
 
 fn lookup_key(raw: &str) -> Option<Key> {
@@ -383,6 +395,8 @@ fn lookup_key(raw: &str) -> Option<Key> {
         "unarchive" => Key::Unarchive,
         "favorite" => Key::Favorite,
         "unfavorite" => Key::Unfavorite,
+        "salaryMin" | "salary_min" => Key::SalaryMin,
+        "salaryMax" | "salary_max" => Key::SalaryMax,
         _ => return None,
     })
 }
@@ -476,6 +490,8 @@ fn assign_field(row: &mut ApplyRow, key: Key, raw_key: &str, value: &Value) -> A
         Key::Unarchive => row.unarchive = Some(parse_bool(raw_key, value)?),
         Key::Favorite => row.favorite = Some(parse_bool(raw_key, value)?),
         Key::Unfavorite => row.unfavorite = Some(parse_bool(raw_key, value)?),
+        Key::SalaryMin => row.salary_min = parse_salary_amount(raw_key, value)?,
+        Key::SalaryMax => row.salary_max = parse_salary_amount(raw_key, value)?,
     }
     Ok(())
 }
@@ -512,6 +528,31 @@ fn parse_bool(key: &str, value: &Value) -> AppResult<bool> {
     match value {
         Value::Bool(flag) => Ok(*flag),
         _ => Err(AppError::from(format!("{key} must be a boolean"))),
+    }
+}
+
+fn parse_salary_amount(key: &str, value: &Value) -> AppResult<FieldUpdate<i64>> {
+    match value {
+        Value::Null => Ok(FieldUpdate::Clear),
+        Value::Number(number) => {
+            let amount = number
+                .as_i64()
+                .filter(|amount| *amount >= 0)
+                .ok_or_else(|| AppError::from(SALARY_BOUNDS_MESSAGE))?;
+            Ok(FieldUpdate::Set(amount))
+        }
+        Value::String(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err(AppError::from(SALARY_BOUNDS_MESSAGE));
+            }
+            let amount = raw
+                .parse::<i64>()
+                .map_err(|_| AppError::from(SALARY_BOUNDS_MESSAGE))?;
+            Ok(FieldUpdate::Set(amount))
+        }
+        _ => Err(AppError::from(format!(
+            "{key} must be a non-negative integer or null"
+        ))),
     }
 }
 
@@ -653,6 +694,13 @@ fn validate_apply_row(row: &ApplyRow) -> AppResult<()> {
     check_score(&row.application_ease, checked_application_ease)?;
     check_score(&row.company_stability, checked_company_stability)?;
     check_score(&row.employment_stability, checked_employment_stability)?;
+    if let (FieldUpdate::Set(minimum), FieldUpdate::Set(maximum)) =
+        (&row.salary_min, &row.salary_max)
+    {
+        if minimum > maximum {
+            return Err(AppError::from(SALARY_BOUNDS_MESSAGE));
+        }
+    }
     Ok(())
 }
 
@@ -813,10 +861,49 @@ mod tests {
             "{typo}"
         );
 
-        let salary = parse_apply_line(r#"{"id":"job-1","salaryMin":100}"#).unwrap_err();
+        let bonus = parse_apply_line(r#"{"id":"job-1","bonus":100}"#).unwrap_err();
         assert!(
-            salary.to_string().contains("Unknown field 'salaryMin'"),
-            "{salary}"
+            bonus.to_string().contains("Unknown field 'bonus'"),
+            "{bonus}"
+        );
+    }
+
+    #[test]
+    fn salary_bounds_map_aliases_null_and_reject_inverted_ranges() {
+        for (min_key, max_key) in [("salaryMin", "salaryMax"), ("salary_min", "salary_max")] {
+            let line = format!(r#"{{"id":"job-1","{min_key}":120000,"{max_key}":"180000"}}"#);
+            let mapped = fields_of(map_line(&line, None));
+            assert_eq!(mapped.salary_min, Some(Some(120000)), "{min_key}");
+            assert_eq!(mapped.salary_max, Some(Some(180000)), "{max_key}");
+            assert_eq!(mapped.is_favorite, None, "{min_key}");
+        }
+
+        let cleared = fields_of(map_line(
+            r#"{"id":"job-1","salaryMin":null,"salary_max":null}"#,
+            None,
+        ));
+        assert_eq!(cleared.salary_min, Some(None));
+        assert_eq!(cleared.salary_max, Some(None));
+        assert_eq!(cleared.is_favorite, None);
+
+        let omitted = fields_of(map_line(r#"{"id":"job-1","status":"applied"}"#, None));
+        assert_eq!(omitted.salary_min, None);
+        assert_eq!(omitted.salary_max, None);
+
+        let inverted =
+            parse_apply_line(r#"{"id":"job-1","salaryMin":200,"salaryMax":100}"#).unwrap_err();
+        assert_eq!(inverted.to_string(), SALARY_BOUNDS_MESSAGE);
+        let negative = parse_apply_line(r#"{"id":"job-1","salary_min":-1}"#).unwrap_err();
+        assert_eq!(negative.to_string(), SALARY_BOUNDS_MESSAGE);
+        let decimal = parse_apply_line(r#"{"id":"job-1","salaryMax":1.5}"#).unwrap_err();
+        assert_eq!(decimal.to_string(), SALARY_BOUNDS_MESSAGE);
+
+        let duplicate =
+            parse_apply_line(r#"{"id":"job-1","salaryMin":1,"salary_min":2}"#).unwrap_err();
+        assert!(
+            duplicate.to_string().contains("salaryMin")
+                && duplicate.to_string().contains("salary_min"),
+            "{duplicate}"
         );
     }
 
