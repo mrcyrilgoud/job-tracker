@@ -355,41 +355,174 @@ pub struct ExistsArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    long_about = "Add one posting by URL, or several jobs from a JSONL file.\n\n\
+Single_Add accepts --appeal and --application-ease (each 1-5), --salary-min, and --salary-max. \
+It still fetches the posting page even when title and company were both supplied. \
+Single_Add errors on duplicates with: A job with this URL is already tracked.\n\n\
+Batch_Add reads --file / -F (a path, or - for stdin) and cannot be combined with a URL or a single-add flag. \
+Rows share one transaction. Unless --dry-run or --no-backup, one rotated pre-write backup is taken through pre_write_backup before any insert, and one CSV rewrite runs after a commit that inserted rows. \
+A rolled-back batch keeps that backup and reports added 0. \
+--dry-run plans without writing (no backup, no CSV refresh). --continue-on-error commits the rows that succeed. \
+--skip-scrape skips the page fetch for every batch row.\n\n\
+Batch_Add skips duplicates as exists (ok, not a failure), including a duplicate found while inserting. \
+A later same-file canonical URL is duplicate_in_file (also ok, not a failure). \
+Neither outcome rolls the batch back.\n\n\
+Scrape skipping: a Batch_Add row with both title and company skips the page fetch; description and location then come only from the row. \
+--skip-scrape skips the page fetch for every batch row and fills a missing title from the URL and a missing company with Unknown company. \
+Single_Add still fetches even when title and company were both supplied. A failed fetch is not an error.\n\n\
+Adds are never auto-favorited. Do not pass -f / --favorite, and do not write \"favorite\": true, unless the human explicitly asked to favorite."
+)]
 pub struct AddArgs {
-    #[arg(help = "Posting URL to track (e.g. Greenhouse, Lever, Ashby, or company careers URL)")]
-    pub url: String,
+    #[arg(
+        required_unless_present = "file",
+        conflicts_with = "file",
+        help = "Posting URL to track (e.g. Greenhouse, Lever, Ashby, or company careers URL)"
+    )]
+    pub url: Option<String>,
 
-    #[arg(short = 't', long, help = "Job title (auto-detected if omitted)")]
+    #[arg(
+        short = 't',
+        long,
+        conflicts_with = "file",
+        help = "Job title (auto-detected if omitted)"
+    )]
     pub title: Option<String>,
 
-    #[arg(short = 'c', long, help = "Company name (auto-detected if omitted)")]
+    #[arg(
+        short = 'c',
+        long,
+        conflicts_with = "file",
+        help = "Company name (auto-detected if omitted)"
+    )]
     pub company: Option<String>,
 
     #[arg(
         long,
         default_value = "wishlist",
+        conflicts_with = "file",
         help = "Initial status (wishlist, applied, interviewing, offer, etc.)"
     )]
     pub status: String,
 
     #[arg(
         long,
+        conflicts_with = "file",
         help = "Date applied (e.g. 'today' or '2026-08-23'). Sets status to 'applied' if status was wishlist"
     )]
     pub applied_at: Option<String>,
 
-    #[arg(long, help = "Initial notes or referral info")]
+    #[arg(long, conflicts_with = "file", help = "Initial notes or referral info")]
     pub notes: Option<String>,
 
-    #[arg(long, help = "Initial job description")]
+    #[arg(long, conflicts_with = "file", help = "Initial job description")]
     pub description: Option<String>,
 
-    #[arg(short = 'l', long, help = "Location (e.g. Remote, San Francisco, CA)")]
+    #[arg(
+        short = 'l',
+        long,
+        conflicts_with = "file",
+        help = "Location (e.g. Remote, San Francisco, CA)"
+    )]
     pub location: Option<String>,
 
-    #[arg(short = 'f', long, help = "Mark as favorite")]
+    #[arg(short = 'f', long, conflicts_with = "file", help = "Mark as favorite")]
     pub favorite: bool,
+
+    #[arg(
+        long,
+        conflicts_with = "file",
+        value_parser = clap::value_parser!(i64).range(1..=5),
+        help = "Overall appeal from 1 (least appealing) to 5 (most appealing)"
+    )]
+    pub appeal: Option<i64>,
+
+    #[arg(
+        long,
+        conflicts_with = "file",
+        value_parser = clap::value_parser!(i64).range(1..=5),
+        help = "How easy the application is, from 1 (hardest) to 5 (easiest)"
+    )]
+    pub application_ease: Option<i64>,
+
+    #[arg(
+        long,
+        value_name = "USD",
+        conflicts_with = "file",
+        allow_negative_numbers = true,
+        value_parser = parse_salary_bound,
+        help = "Minimum annual salary in USD. Same parser and error as jt update --salary-min"
+    )]
+    pub salary_min: Option<i64>,
+
+    #[arg(
+        long,
+        value_name = "USD",
+        conflicts_with = "file",
+        allow_negative_numbers = true,
+        value_parser = parse_salary_bound,
+        help = "Maximum annual salary in USD. Same parser and error as jt update --salary-max"
+    )]
+    pub salary_max: Option<i64>,
+
+    #[arg(
+        short = 'F',
+        long = "file",
+        value_name = "PATH",
+        help = "Batch_Add JSONL file of jobs to add (-F), or - for stdin. One transaction; cannot be combined with a URL or single-add flags"
+    )]
+    pub file: Option<PathBuf>,
+
+    #[arg(
+        long = "dry-run",
+        requires = "file",
+        conflicts_with_all = SINGLE_ADD_ARG_IDS,
+        help = "Batch only: plan without writing (no backup and no CSV refresh)"
+    )]
+    pub dry_run: bool,
+
+    #[arg(
+        long = "continue-on-error",
+        requires = "file",
+        conflicts_with_all = SINGLE_ADD_ARG_IDS,
+        help = "Batch only: commit the rows that succeed. Without this, a failure rolls the batch back, keeps any backup, and reports added 0"
+    )]
+    pub continue_on_error: bool,
+
+    #[arg(
+        long = "no-backup",
+        requires = "file",
+        conflicts_with_all = SINGLE_ADD_ARG_IDS,
+        help = "Batch only: skip the one rotated pre-write backup taken through pre_write_backup"
+    )]
+    pub no_backup: bool,
+
+    #[arg(
+        long = "skip-scrape",
+        requires = "file",
+        conflicts_with_all = SINGLE_ADD_ARG_IDS,
+        help = "Batch only: skip the page fetch for every row (URL-guess title, Unknown company). A row with both title and company already skips the fetch; Single_Add still fetches"
+    )]
+    pub skip_scrape: bool,
 }
+
+/// Single-add argument ids. Batch-only flags conflict with these so a URL
+/// (or any other single-add flag) cannot waive `requires = "file"`.
+const SINGLE_ADD_ARG_IDS: [&str; 13] = [
+    "url",
+    "title",
+    "company",
+    "status",
+    "applied_at",
+    "notes",
+    "description",
+    "location",
+    "favorite",
+    "appeal",
+    "application_ease",
+    "salary_min",
+    "salary_max",
+];
 
 #[derive(Debug, Args)]
 pub struct UpdateArgs {

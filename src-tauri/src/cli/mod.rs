@@ -1,3 +1,4 @@
+mod add_batch;
 pub mod apply;
 pub mod args;
 pub mod handlers;
@@ -145,6 +146,56 @@ pub(crate) fn open_cli_connection_for_command(
     Ok(conn)
 }
 
+/// Open an existing database read-only for add-file planning.
+///
+/// A missing database is not created: there is no existing job to find, and
+/// this step must not insert jobs or refresh the CSV. An existing database
+/// whose schema is older than this build is migrated first, the same way
+/// other CLI reads do, so the duplicate lookup can see current columns.
+/// Callers still read the add file before calling this.
+fn open_existing_add_plan_connection(paths: &DataPaths) -> AppResult<Option<Connection>> {
+    if !paths.db_path.is_file() {
+        return Ok(None);
+    }
+    let current = {
+        let probe = Connection::open_with_flags(
+            &paths.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        probe.busy_timeout(std::time::Duration::from_secs(5))?;
+        crate::db::schema_is_current(&probe)?
+    };
+    if !current {
+        // The file already exists. Migrating it does not create a database
+        // for a missing path, and it does not insert jobs.
+        drop(open_cli_connection(paths)?);
+    }
+    let conn =
+        Connection::open_with_flags(&paths.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "query_only", true)?;
+    Ok(Some(conn))
+}
+
+/// Read an add JSONL file, or stdin when the path is `-`.
+/// Callers must do this before opening SQLite so a missing file cannot
+/// create or migrate a database. Same messages as `jt apply`.
+fn read_add_file(file: &std::path::Path) -> AppResult<String> {
+    if file.as_os_str() == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|err| {
+            crate::error::AppError::from(format!("Failed to read JSONL from stdin: {err}"))
+        })?;
+        return Ok(buf);
+    }
+    std::fs::read_to_string(file).map_err(|err| {
+        crate::error::AppError::from(format!(
+            "Failed to read JSONL file {}: {err}",
+            file.display()
+        ))
+    })
+}
+
 pub async fn run_cli(cli: Cli) -> AppResult<i32> {
     let paths = if let Some(dir) = cli.data_dir {
         DataPaths::from_data_dir(dir)
@@ -228,8 +279,30 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
             }
         }
         Commands::Add(args) => {
-            let mut conn = open_cli_connection_for_command(&paths, json, quiet)?;
-            handlers::handle_add(&mut conn, &paths, args, json, quiet).await?;
+            if let Some(file) = args.file.as_ref() {
+                // Match `jt apply`: read before SQLite so a missing file does
+                // not create or migrate a database. Planning still finishes
+                // before BEGIN IMMEDIATE. A pre-write failure does not open a
+                // write transaction, take a backup, or refresh the CSV.
+                let text = read_add_file(file)?;
+                add_batch::execute_add_batch(
+                    &paths,
+                    &text,
+                    add_batch::AddBatchOptions {
+                        skip_scrape: args.skip_scrape,
+                        dry_run: args.dry_run,
+                        continue_on_error: args.continue_on_error,
+                        no_backup: args.no_backup,
+                        json,
+                        quiet,
+                    },
+                    |url| async move { crate::jobs::metadata::resolve_job_metadata(&url).await },
+                )
+                .await?;
+            } else {
+                let mut conn = open_cli_connection_for_command(&paths, json, quiet)?;
+                handlers::handle_add(&mut conn, &paths, args, json, quiet).await?;
+            }
         }
         Commands::Update(args) => {
             let conn = open_cli_connection_for_command(&paths, json, quiet)?;
@@ -489,7 +562,7 @@ mod tests {
         .unwrap();
         match cli.command {
             Some(Commands::Add(args)) => {
-                assert_eq!(args.url, "https://example.com/job/123");
+                assert_eq!(args.url.as_deref(), Some("https://example.com/job/123"));
                 assert_eq!(args.title.as_deref(), Some("Staff Engineer"));
                 assert_eq!(args.company.as_deref(), Some("Stripe"));
                 assert_eq!(args.notes.as_deref(), Some("Referred by Alex"));
@@ -497,9 +570,367 @@ mod tests {
                     args.description.as_deref(),
                     Some("Design distributed ledgers")
                 );
+                assert_eq!(args.status, "wishlist");
+                assert_eq!(args.appeal, None);
+                assert_eq!(args.application_ease, None);
+                assert_eq!(args.salary_min, None);
+                assert_eq!(args.salary_max, None);
+                assert!(args.file.is_none());
+                assert!(!args.dry_run);
+                assert!(!args.continue_on_error);
+                assert!(!args.no_backup);
+                assert!(!args.skip_scrape);
             }
             _ => panic!("Expected Add command"),
         }
+        assert!(Cli::try_parse_from(["job-tracker", "add"]).is_err());
+    }
+
+    #[test]
+    fn parses_scored_add_args() {
+        let cli = Cli::try_parse_from([
+            "job-tracker",
+            "add",
+            "https://example.com/job/123",
+            "--appeal",
+            "4",
+            "--application-ease",
+            "5",
+            "--salary-min",
+            "0",
+            "--salary-max",
+            "180000",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Add(args)) => {
+                assert_eq!(args.url.as_deref(), Some("https://example.com/job/123"));
+                assert_eq!(args.appeal, Some(4));
+                assert_eq!(args.application_ease, Some(5));
+                assert_eq!(args.salary_min, Some(0));
+                assert_eq!(args.salary_max, Some(180000));
+                assert!(args.file.is_none());
+            }
+            _ => panic!("Expected Add command"),
+        }
+    }
+
+    #[test]
+    fn rejects_add_appeal_outside_clap_range() {
+        let err = Cli::try_parse_from([
+            "job-tracker",
+            "add",
+            "https://example.com/job/123",
+            "--appeal",
+            "6",
+        ])
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("1..=5"),
+            "expected clap's range error, got {message}"
+        );
+        assert!(
+            !message.contains(crate::jobs::service::SALARY_BOUNDS_MESSAGE),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn rejects_add_salary_with_salary_bounds_message() {
+        for value in ["-1", "1.5", ""] {
+            let err = Cli::try_parse_from([
+                "job-tracker",
+                "add",
+                "https://example.com/job/123",
+                "--salary-min",
+                value,
+            ])
+            .unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(crate::jobs::service::SALARY_BOUNDS_MESSAGE),
+                "value {value:?}: {message}"
+            );
+            assert!(
+                !message.contains("not in"),
+                "value {value:?} used clap range text: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_add_file_and_rejects_batch_flags_without_file() {
+        for argv in [
+            ["add", "--file", "keepers.jsonl"],
+            ["add", "-F", "keepers.jsonl"],
+            ["add", "--file", "-"],
+        ] {
+            let mut full = vec!["job-tracker"];
+            full.extend_from_slice(&argv);
+            let cli = Cli::try_parse_from(full).unwrap_or_else(|err| panic!("{argv:?}: {err}"));
+            match cli.command {
+                Some(Commands::Add(args)) => {
+                    let expected = if argv[1] == "--file" && argv[2] == "-" {
+                        "-"
+                    } else {
+                        "keepers.jsonl"
+                    };
+                    assert_eq!(
+                        args.file.as_deref(),
+                        Some(std::path::Path::new(expected)),
+                        "{argv:?}"
+                    );
+                    assert!(args.url.is_none(), "{argv:?}");
+                    // Defaulted --status is not an explicit flag, so it must
+                    // not conflict with --file.
+                    assert_eq!(args.status, "wishlist", "{argv:?}");
+                    assert!(!args.dry_run);
+                }
+                _ => panic!("Expected Add command for {argv:?}"),
+            }
+        }
+
+        let with_batch_flags = Cli::try_parse_from([
+            "job-tracker",
+            "add",
+            "-F",
+            "-",
+            "--dry-run",
+            "--continue-on-error",
+            "--no-backup",
+            "--skip-scrape",
+        ])
+        .unwrap();
+        match with_batch_flags.command {
+            Some(Commands::Add(args)) => {
+                assert_eq!(args.file.as_deref(), Some(std::path::Path::new("-")));
+                assert!(args.dry_run);
+                assert!(args.continue_on_error);
+                assert!(args.no_backup);
+                assert!(args.skip_scrape);
+                assert!(args.url.is_none());
+            }
+            _ => panic!("Expected Add command"),
+        }
+
+        for flag in [
+            "--dry-run",
+            "--continue-on-error",
+            "--no-backup",
+            "--skip-scrape",
+        ] {
+            for argv in [
+                vec!["job-tracker", "add", flag],
+                vec!["job-tracker", "add", "https://example.com/job/123", flag],
+            ] {
+                let err = Cli::try_parse_from(argv).unwrap_err();
+                let message = err.to_string();
+                assert!(
+                    message.contains(flag)
+                        || message.contains("file")
+                        || message.contains("required"),
+                    "{flag}: {message}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn add_file_rejects_url_and_explicit_single_add_flags() {
+        // Proves clap does not treat the defaulted status as present: the
+        // case above parses. An explicit --status still conflicts.
+        let rejected: &[&[&str]] = &[
+            &["add", "https://example.com/job", "--file", "keepers.jsonl"],
+            &["add", "--file", "keepers.jsonl", "--title", "Role"],
+            &["add", "--file", "keepers.jsonl", "--company", "Acme"],
+            &["add", "--file", "keepers.jsonl", "--status", "wishlist"],
+            &["add", "--file", "keepers.jsonl", "--status", "applied"],
+            &["add", "--file", "keepers.jsonl", "--applied-at", "today"],
+            &["add", "--file", "keepers.jsonl", "--notes", "n"],
+            &["add", "--file", "keepers.jsonl", "--description", "d"],
+            &["add", "--file", "keepers.jsonl", "--location", "Remote"],
+            &["add", "--file", "keepers.jsonl", "--favorite"],
+            &["add", "--file", "keepers.jsonl", "--appeal", "3"],
+            &["add", "--file", "keepers.jsonl", "--application-ease", "3"],
+            &["add", "--file", "keepers.jsonl", "--salary-min", "1"],
+            &["add", "--file", "keepers.jsonl", "--salary-max", "2"],
+        ];
+        for argv in rejected {
+            let mut full = vec!["job-tracker"];
+            full.extend_from_slice(argv);
+            assert!(
+                Cli::try_parse_from(full).is_err(),
+                "expected conflict for {argv:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_file_is_read_before_sqlite_and_a_valid_file_inserts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let missing_dir = temp_dir.path().join("no-db");
+        let missing_file = temp_dir.path().join("absent.jsonl");
+        let missing = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            missing_dir.to_str().unwrap(),
+            "add",
+            "--file",
+            missing_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let missing_err = super::run_cli(missing).await.unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("Failed to read JSONL file"),
+            "{missing_err}"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "a missing add file created {missing_dir:?}"
+        );
+
+        let data_dir = temp_dir.path().join("data");
+        let file = temp_dir.path().join("keepers.jsonl");
+        std::fs::write(
+            &file,
+            "{\"url\":\"https://example.com/jobs/1\",\"title\":\"Role\",\"company\":\"Acme\"}\n",
+        )
+        .unwrap();
+        let present = Cli::try_parse_from([
+            "job-tracker",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "add",
+            "-F",
+            file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let code = super::run_cli(present)
+            .await
+            .expect("adding a readable file should succeed");
+        assert_eq!(code, 0);
+        let paths = DataPaths::from_data_dir(data_dir.clone());
+        assert!(
+            paths.db_path.is_file(),
+            "a valid add file should create SQLite"
+        );
+        let conn = Connection::open(&paths.db_path).unwrap();
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1);
+        let backups = std::fs::read_dir(paths.data_dir.join("backups"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| handlers::is_cli_backup_file_name(&entry.file_name().to_string_lossy()))
+            .count();
+        assert_eq!(backups, 1);
+        assert!(paths.jobs_csv_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn add_file_migrates_an_existing_legacy_database_before_planning() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp_dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE companies (
+              id TEXT PRIMARY KEY NOT NULL,
+              name TEXT NOT NULL,
+              careers_url TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            CREATE TABLE jobs (
+              id TEXT PRIMARY KEY NOT NULL,
+              company_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              url TEXT NOT NULL,
+              canonical_url TEXT NOT NULL,
+              source_external_id TEXT,
+              status TEXT NOT NULL DEFAULT 'wishlist',
+              posting_state TEXT NOT NULL DEFAULT 'unknown',
+              source TEXT NOT NULL DEFAULT 'manual',
+              is_new_from_watch INTEGER NOT NULL DEFAULT 0,
+              missing_from_sync_count INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+            INSERT INTO companies (id, name, created_at, updated_at)
+              VALUES ('c1', 'Legacy Co', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO jobs (
+              id, company_id, title, url, canonical_url, status, posting_state, source,
+              is_new_from_watch, missing_from_sync_count, created_at, updated_at
+            ) VALUES (
+              'j1', 'c1', 'Engineer', 'https://example.com/jobs/legacy', 'https://example.com/jobs/legacy',
+              'wishlist', 'unknown', 'manual', 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            PRAGMA user_version = 0;
+            "#,
+        )
+        .unwrap();
+        let columns_before: Vec<String> = conn
+            .prepare("PRAGMA table_info(jobs)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            !columns_before
+                .iter()
+                .any(|name| name == "watch_disposition"),
+            "fixture must predate watch_disposition"
+        );
+        drop(conn);
+
+        let text = "{\"url\":\"https://example.com/jobs/legacy?utm_source=x\",\"title\":\"Ignored\",\"company\":\"Other\"}\n";
+        super::add_batch::execute_add_batch(
+            &paths,
+            text,
+            super::add_batch::AddBatchOptions {
+                skip_scrape: true,
+                dry_run: true,
+                continue_on_error: false,
+                no_backup: true,
+                json: true,
+                quiet: true,
+            },
+            |_url| async { Err(crate::error::AppError::from("must not fetch")) },
+        )
+        .await
+        .expect("legacy database should be migrated before planning");
+
+        let summary = super::add_batch::take_add_batch_summary().expect("summary");
+        assert_eq!(summary["dryRun"], true);
+        assert_eq!(summary["added"], 0);
+        assert_eq!(summary["results"][0]["outcome"], "exists");
+        assert_eq!(summary["results"][0]["ok"], true);
+        assert_eq!(summary["results"][0]["id"], "j1");
+        assert_eq!(summary["results"][0]["status"], "wishlist");
+
+        let conn = Connection::open(&paths.db_path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(jobs)")
+            .unwrap()
+            .query_map([], |row| row.get(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(columns.iter().any(|name| name == "watch_disposition"));
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1, "dry-run must not insert");
     }
 
     #[test]
@@ -871,7 +1302,7 @@ mod tests {
 
         // 1. Add job with description and notes
         let add_args = AddArgs {
-            url: "https://example.com/jobs/staff-eng".to_string(),
+            url: Some("https://example.com/jobs/staff-eng".to_string()),
             title: Some("Staff Engineer".to_string()),
             company: Some("Acme Corp".to_string()),
             status: "wishlist".to_string(),
@@ -880,6 +1311,15 @@ mod tests {
             description: Some("Original job requirements and responsibilities".to_string()),
             location: Some("Remote".to_string()),
             favorite: true,
+            appeal: None,
+            application_ease: None,
+            salary_min: None,
+            salary_max: None,
+            file: None,
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
+            skip_scrape: false,
         };
         handlers::handle_add(&mut conn, &paths, add_args, true, true)
             .await

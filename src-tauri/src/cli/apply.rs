@@ -531,7 +531,7 @@ fn parse_bool(key: &str, value: &Value) -> AppResult<bool> {
     }
 }
 
-fn parse_salary_amount(key: &str, value: &Value) -> AppResult<FieldUpdate<i64>> {
+pub(crate) fn parse_salary_amount(key: &str, value: &Value) -> AppResult<FieldUpdate<i64>> {
     match value {
         Value::Null => Ok(FieldUpdate::Clear),
         Value::Number(number) => {
@@ -556,7 +556,7 @@ fn parse_salary_amount(key: &str, value: &Value) -> AppResult<FieldUpdate<i64>> 
     }
 }
 
-fn parse_score(
+pub(crate) fn parse_score(
     value: &Value,
     message: &'static str,
     check: fn(i64) -> Result<i64, &'static str>,

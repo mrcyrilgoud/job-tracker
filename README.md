@@ -199,8 +199,27 @@ https://example.com/a
 https://example.com/b/
 EOF
 
-# Add job by URL (auto-scrapes title, company, location)
+# Add job by URL (auto-scrapes title, company, location).
+# Single add still fetches the page even when title and company are both supplied.
+# A duplicate URL is an error: A job with this URL is already tracked.
 jt add "https://boards.greenhouse.io/stripe/jobs/12345" --status wishlist --notes "Referred by Alex" --json
+
+# Scored single-URL add. Appeal and application ease are 1-5. Salary is annual USD.
+jt add "https://boards.greenhouse.io/stripe/jobs/12345" --appeal 4 --application-ease 3 --salary-min 150000 --salary-max 190000 --json
+
+# Batch add. -F is the same as --file. One transaction, one rotated pre-write
+# backup through pre_write_backup unless --no-backup, and one CSV rewrite after
+# a commit that inserted rows. --dry-run writes nothing (no backup, no CSV
+# refresh). --continue-on-error commits the rows that succeed. A rolled-back
+# batch keeps its backup and reports added 0. Batch add skips duplicates as
+# exists (ok, not a failure); a later same-file canonical URL is
+# duplicate_in_file. A row with both title and company skips the page fetch;
+# --skip-scrape skips it for every batch row. Single add still fetches.
+# Adds are never auto-favorited: do not pass -f / --favorite, and do not write
+# "favorite": true, unless the human explicitly asked to favorite.
+jt add --file keepers.jsonl --json
+jt add -F keepers.jsonl --dry-run --skip-scrape --json
+jt add --file - --continue-on-error --no-backup --json
 
 # Update status or log notes
 jt update <job_id> --status applied --applied-at today --json

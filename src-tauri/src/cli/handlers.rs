@@ -32,7 +32,7 @@ use crate::jobs::service::{
     get_pipeline_counts, get_weekly_activity, job_cols, list_jobs, map_job,
     parse_created_since_bound, parse_updated_since_bound, partition_statuses,
     reset_dismissed_watch_job, save_open_watch_job, set_job_favorite, unarchive_job, update_job,
-    validate_date_range, JobFilters, UpdateJobInput, JOB_COL_COUNT,
+    validate_date_range, JobFilters, UpdateJobInput, JOB_COL_COUNT, SALARY_BOUNDS_MESSAGE,
 };
 use crate::models::{is_job_status, Job, JobDetail, JobListItem};
 use crate::runner::run_jobs_cycle_trigger;
@@ -330,8 +330,11 @@ pub fn handle_exists(conn: &Connection, args: ExistsArgs, json: bool) -> AppResu
 #[cfg(test)]
 thread_local! {
     static CSV_SYNC_COUNT: Cell<usize> = const { Cell::new(0) };
+    static BACKUP_COUNT: Cell<usize> = const { Cell::new(0) };
     static LAST_BATCH_SUMMARY: RefCell<Option<String>> = const { RefCell::new(None) };
     static LAST_SINGLE_UPDATE_JSON: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_ADD_JSON: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LAST_ADD_HUMAN: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -342,6 +345,16 @@ pub(crate) fn reset_csv_sync_count() {
 #[cfg(test)]
 pub(crate) fn csv_sync_count() -> usize {
     CSV_SYNC_COUNT.with(|count| count.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_backup_count() {
+    BACKUP_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn backup_count() -> usize {
+    BACKUP_COUNT.with(|count| count.get())
 }
 
 #[cfg(test)]
@@ -362,6 +375,20 @@ pub(crate) fn take_single_update_json() -> Option<serde_json::Value> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn take_add_json() -> Option<serde_json::Value> {
+    LAST_ADD_JSON.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|text| serde_json::from_str(&text).ok())
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn take_add_human() -> Option<String> {
+    LAST_ADD_HUMAN.with(|slot| slot.borrow_mut().take())
+}
+
 /// One-target `--json` still prints a `JobDetail`. Tests read the same value
 /// `print_json` serializes; stdout itself is not available to libtest.
 fn emit_single_update_json(detail: &JobDetail) {
@@ -372,7 +399,7 @@ fn emit_single_update_json(detail: &JobDetail) {
     print_json(detail);
 }
 
-fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
+pub(crate) fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
     #[cfg(test)]
     CSV_SYNC_COUNT.with(|count| count.set(count.get() + 1));
     if let Ok(csv_path) = active_csv_path(conn, &paths.jobs_csv_path) {
@@ -627,12 +654,25 @@ pub async fn handle_add(
     json: bool,
     quiet: bool,
 ) -> AppResult<()> {
-    let url = args.url.trim();
+    #[cfg(test)]
+    {
+        LAST_ADD_JSON.with(|slot| *slot.borrow_mut() = None);
+        LAST_ADD_HUMAN.with(|slot| *slot.borrow_mut() = None);
+    }
+    // `--file` is planned by `run_cli` before SQLite opens. Refuse here so a
+    // direct caller cannot fall through into a single-URL insert.
+    if args.file.is_some() {
+        return Err(AppError::from(
+            "jt add --file must be planned before the single-URL path",
+        ));
+    }
+    let url = args.url.as_deref().map(str::trim).unwrap_or("");
     if url.is_empty() {
         return Err(AppError::from("URL cannot be empty"));
     }
 
-    // Resolve metadata via scraper
+    // Single_Add always attempts the metadata fetch, even when title and
+    // company were both supplied. Batch add skips that fetch; this path must not.
     let (resolved_title, resolved_company, resolved_description, resolved_location) = {
         let (meta, title) =
             resolve_add_metadata_with(url, args.title.as_deref(), || resolve_job_metadata(url))
@@ -669,7 +709,27 @@ pub async fn handle_add(
         )));
     }
 
-    let (mut job, company) = create_job_from_url_with_careers(
+    // Each salary flag already went through parse_salary_bound. This only
+    // rejects an inverted pair, before any insert.
+    if args
+        .salary_min
+        .zip(args.salary_max)
+        .is_some_and(|(minimum, maximum)| minimum > maximum)
+    {
+        return Err(AppError::from(SALARY_BOUNDS_MESSAGE));
+    }
+
+    let scored = args.appeal.is_some()
+        || args.application_ease.is_some()
+        || args.salary_min.is_some()
+        || args.salary_max.is_some();
+    if scored {
+        conn.execute_batch("SAVEPOINT add_with_scores")
+            .map_err(map_sqlite)?;
+    }
+    // Do not use `?` here. A create error must release the outer savepoint first.
+    // create_job and update_job already open nested SAVEPOINT job_create / job_update.
+    let created = create_job_from_url_with_careers(
         conn,
         url,
         &resolved_title,
@@ -680,7 +740,39 @@ pub async fn handle_add(
         resolved_description.as_deref(),
         resolved_location.as_deref(),
         None,
-    )?;
+    );
+    let (mut job, company) = match created {
+        Ok(pair) => pair,
+        Err(error) => {
+            if scored {
+                rollback_add_with_scores(conn);
+            }
+            return Err(error);
+        }
+    };
+    if scored {
+        match update_job(
+            conn,
+            &job.id,
+            UpdateJobInput {
+                appeal: args.appeal.map(Some),
+                application_ease: args.application_ease.map(Some),
+                salary_min: args.salary_min.map(Some),
+                salary_max: args.salary_max.map(Some),
+                ..UpdateJobInput::default()
+            },
+        ) {
+            Ok(detail) => {
+                job = detail.job;
+                conn.execute_batch("RELEASE add_with_scores")
+                    .map_err(map_sqlite)?;
+            }
+            Err(error) => {
+                rollback_add_with_scores(conn);
+                return Err(error);
+            }
+        }
+    }
 
     if args.favorite {
         let _ = set_job_favorite(conn, &job.id, true);
@@ -694,14 +786,29 @@ pub async fn handle_add(
             "job": job,
             "company": company
         });
+        #[cfg(test)]
+        LAST_ADD_JSON.with(|slot| {
+            *slot.borrow_mut() = serde_json::to_string(&out).ok();
+        });
         print_raw_json(&out);
     } else if !quiet {
         println!("✓ Added job: {} — {}", job.title, company.name);
         println!("  ID:     {}", job.id);
         println!("  Status: {}", job.status);
         println!("  URL:    {}", job.url);
+        #[cfg(test)]
+        LAST_ADD_HUMAN.with(|slot| {
+            *slot.borrow_mut() = Some(format!(
+                "✓ Added job: {} — {}\n  ID:     {}\n  Status: {}\n  URL:    {}",
+                job.title, company.name, job.id, job.status, job.url
+            ));
+        });
     }
     Ok(())
+}
+
+fn rollback_add_with_scores(conn: &Connection) {
+    let _ = conn.execute_batch("ROLLBACK TO add_with_scores; RELEASE add_with_scores");
 }
 
 async fn resolve_add_metadata_with<F, Fut>(
@@ -924,7 +1031,7 @@ fn remove_partial_backup(dest: &Path) {
 /// `--no-backup` skips it. The caller holds a write reservation but has not
 /// modified rows. Unchanged batches, dry-runs, and single-target updates skip
 /// the backup. A backup failure aborts before any write.
-fn pre_write_backup(
+pub(crate) fn pre_write_backup(
     conn: &Connection,
     paths: &DataPaths,
     no_backup: bool,
@@ -932,6 +1039,8 @@ fn pre_write_backup(
     if no_backup {
         return Ok(None);
     }
+    #[cfg(test)]
+    BACKUP_COUNT.with(|count| count.set(count.get() + 1));
     // The caller reserves the writer before resolving targets. A separate
     // reader sees the committed pre-write state without trying to back up a
     // source handle that already owns a write transaction.
@@ -3843,6 +3952,276 @@ mod tests {
             title,
             crate::util::guess_title_from_url("https://example.test/jobs/platform-engineer")
         );
+    }
+
+    fn bare_add_args(url: &str) -> AddArgs {
+        AddArgs {
+            url: Some(url.to_string()),
+            title: Some("Staff Engineer".to_string()),
+            company: Some("Acme Corp".to_string()),
+            status: "wishlist".to_string(),
+            applied_at: None,
+            notes: None,
+            description: Some("Build the pipeline".to_string()),
+            location: Some("Remote".to_string()),
+            favorite: false,
+            appeal: None,
+            application_ease: None,
+            salary_min: None,
+            salary_max: None,
+            file: None,
+            dry_run: false,
+            continue_on_error: false,
+            no_backup: false,
+            skip_scrape: false,
+        }
+    }
+
+    fn add_fixture() -> (tempfile::TempDir, DataPaths, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        migrate(&conn).unwrap();
+        reset_csv_sync_count();
+        (dir, paths, conn)
+    }
+
+    fn job_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn company_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM companies", [], |row| row.get(0))
+            .unwrap()
+    }
+
+    fn csv_cell(paths: &DataPaths, header: &str) -> String {
+        let csv = std::fs::read_to_string(&paths.jobs_csv_path).unwrap();
+        let parsed = crate::jobs::csv::parse_csv(&csv);
+        let index = parsed[0]
+            .iter()
+            .position(|name| name == header)
+            .unwrap_or_else(|| panic!("missing CSV column {header}"));
+        parsed[1][index].clone()
+    }
+
+    #[tokio::test]
+    async fn single_add_without_new_flags_keeps_output_and_takes_no_backup() {
+        let (_dir, paths, mut conn) = add_fixture();
+
+        let mut missing = bare_add_args("https://example.com/jobs/missing");
+        missing.url = None;
+        assert_eq!(
+            handle_add(&mut conn, &paths, missing, true, true)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "URL cannot be empty"
+        );
+        let mut blank = bare_add_args("https://example.com/jobs/blank");
+        blank.url = Some("   ".to_string());
+        assert_eq!(
+            handle_add(&mut conn, &paths, blank, true, true)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "URL cannot be empty"
+        );
+        let mut batched = bare_add_args("https://example.com/jobs/batched");
+        batched.file = Some(std::path::PathBuf::from("keepers.jsonl"));
+        assert_eq!(
+            handle_add(&mut conn, &paths, batched, true, true)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "jt add --file must be planned before the single-URL path"
+        );
+        assert_eq!(job_count(&conn), 0);
+        assert_eq!(csv_sync_count(), 0);
+
+        let url = "https://example.com/jobs/plain-json";
+        handle_add(&mut conn, &paths, bare_add_args(url), true, true)
+            .await
+            .unwrap();
+        let output = take_add_json().expect("json add output");
+        let keys: Vec<_> = output.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["job".to_string(), "company".to_string()]);
+        assert_eq!(output["job"]["title"], "Staff Engineer");
+        assert_eq!(output["job"]["status"], "wishlist");
+        assert_eq!(output["job"]["url"], url);
+        assert!(output["job"]["appeal"].is_null());
+        assert!(output["job"]["applicationEase"].is_null());
+        assert!(output["job"]["salaryMin"].is_null());
+        assert!(output["job"]["salaryMax"].is_null());
+        assert_eq!(output["job"]["isFavorite"], false);
+        assert_eq!(output["company"]["name"], "Acme Corp");
+        assert!(take_add_human().is_none());
+
+        let stored = get_job_by_id(&conn, output["job"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.appeal, None);
+        assert_eq!(stored.application_ease, None);
+        assert_eq!(stored.salary_min, None);
+        assert_eq!(stored.salary_max, None);
+        assert!(!stored.is_favorite);
+        assert_eq!(stored.created_at, stored.updated_at);
+        assert_eq!(csv_cell(&paths, "appeal"), "");
+        assert_eq!(csv_cell(&paths, "application_ease"), "");
+
+        let human_url = "https://example.com/jobs/plain-human";
+        handle_add(&mut conn, &paths, bare_add_args(human_url), false, false)
+            .await
+            .unwrap();
+        let human_id = resolve_target_job_id(&conn, human_url).unwrap();
+        let expected = format!(
+            "✓ Added job: Staff Engineer — Acme Corp\n  ID:     {human_id}\n  Status: wishlist\n  URL:    {human_url}"
+        );
+        assert_eq!(take_add_human().as_deref(), Some(expected.as_str()));
+        assert!(take_add_json().is_none());
+        assert_eq!(csv_sync_count(), 2);
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(conn.is_autocommit());
+        assert_eq!(job_count(&conn), 2);
+    }
+
+    #[tokio::test]
+    async fn single_add_with_scores_stores_appeal_ease_and_salary() {
+        let (_dir, paths, mut conn) = add_fixture();
+        let url = "https://example.com/jobs/scored";
+        let mut args = bare_add_args(url);
+        args.appeal = Some(4);
+        args.application_ease = Some(3);
+        args.salary_min = Some(150_000);
+        args.salary_max = Some(190_000);
+
+        handle_add(&mut conn, &paths, args, true, true)
+            .await
+            .unwrap();
+
+        let output = take_add_json().expect("scored json");
+        assert_eq!(
+            output
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["job".to_string(), "company".to_string()]
+        );
+        assert_eq!(output["job"]["appeal"], 4);
+        assert_eq!(output["job"]["applicationEase"], 3);
+        assert_eq!(output["job"]["salaryMin"], 150_000);
+        assert_eq!(output["job"]["salaryMax"], 190_000);
+        assert_eq!(output["job"]["isFavorite"], false);
+        assert_eq!(output["company"]["name"], "Acme Corp");
+
+        let stored = get_job_by_id(&conn, output["job"]["id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.appeal, Some(4));
+        assert_eq!(stored.application_ease, Some(3));
+        assert_eq!(stored.salary_min, Some(150_000));
+        assert_eq!(stored.salary_max, Some(190_000));
+        assert!(!stored.is_favorite);
+        let favorited: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id = ?1 AND type = 'favorited'",
+                [&stored.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(favorited, 0);
+        assert_eq!(csv_cell(&paths, "appeal"), "4");
+        assert_eq!(csv_cell(&paths, "application_ease"), "3");
+        assert_eq!(csv_sync_count(), 1);
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(conn.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn single_add_inverted_salary_leaves_no_job() {
+        let (_dir, paths, mut conn) = add_fixture();
+        let mut args = bare_add_args("https://example.com/jobs/inverted-salary");
+        args.salary_min = Some(190_000);
+        args.salary_max = Some(150_000);
+        args.appeal = Some(5);
+
+        let error = handle_add(&mut conn, &paths, args, true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), SALARY_BOUNDS_MESSAGE);
+        assert_eq!(job_count(&conn), 0);
+        assert_eq!(company_count(&conn), 0);
+        assert_eq!(csv_sync_count(), 0);
+        assert!(take_add_json().is_none());
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(conn.is_autocommit());
+        assert!(!paths.jobs_csv_path.exists());
+    }
+
+    #[tokio::test]
+    async fn single_add_score_update_failure_rolls_back_the_job() {
+        let (_dir, paths, mut conn) = add_fixture();
+        let mut args = bare_add_args("https://example.com/jobs/bad-appeal");
+        // Bypass clap's 1..=5 parser. update_job rejects this and the outer
+        // savepoint must remove the job create already performed.
+        args.appeal = Some(9);
+
+        let error = handle_add(&mut conn, &paths, args, true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), crate::models::APPEAL_RANGE_MESSAGE);
+        assert_eq!(job_count(&conn), 0);
+        assert_eq!(company_count(&conn), 0);
+        assert_eq!(csv_sync_count(), 0);
+        assert!(take_add_json().is_none());
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(conn.is_autocommit());
+    }
+
+    #[tokio::test]
+    async fn single_add_duplicate_url_still_errors() {
+        let (_dir, paths, mut conn) = add_fixture();
+        let url = "https://example.com/jobs/duplicate";
+        handle_add(&mut conn, &paths, bare_add_args(url), true, true)
+            .await
+            .unwrap();
+        let original = get_job_by_id(&conn, &resolve_target_job_id(&conn, url).unwrap())
+            .unwrap()
+            .unwrap();
+        reset_csv_sync_count();
+
+        let duplicate = handle_add(&mut conn, &paths, bare_add_args(url), true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            duplicate.to_string(),
+            "A job with this URL is already tracked"
+        );
+
+        let mut scored = bare_add_args(url);
+        scored.appeal = Some(2);
+        scored.salary_min = Some(10);
+        let scored_duplicate = handle_add(&mut conn, &paths, scored, true, true)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            scored_duplicate.to_string(),
+            "A job with this URL is already tracked"
+        );
+
+        assert_eq!(job_count(&conn), 1);
+        let stored = get_job_by_id(&conn, &original.id).unwrap().unwrap();
+        assert_eq!(stored.appeal, None);
+        assert_eq!(stored.salary_min, None);
+        assert_eq!(stored.updated_at, original.updated_at);
+        assert_eq!(csv_sync_count(), 0);
+        assert!(take_add_json().is_none());
+        assert!(!paths.data_dir.join("backups").exists());
+        assert!(conn.is_autocommit());
     }
 
     fn scan_args(limit: Option<usize>) -> WatchListArgs {

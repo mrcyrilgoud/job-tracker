@@ -59,6 +59,8 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Detail + history | `jt get <id_or_url> --json` |
 | Compact detail | `jt get <id_or_url> --json --compact` |
 | Add from URL | `jt add "<url>" --status wishlist --notes "…" --json` |
+| Scored single add | `jt add <URL> --appeal N --application-ease N --salary-min N --salary-max N --json` |
+| Batch add from JSONL | `jt add --file keepers.jsonl --json` (`-F` is the same as `--file`) |
 | Status / applied date | `jt update <id> --status applied --applied-at today --json` |
 | Same flags on several jobs | `jt update <id1> <id2> --status applied --json` |
 | Apply a JSONL triage file | `jt apply --file triage.jsonl --json` |
@@ -75,6 +77,14 @@ Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only 
 | Full sync cycle | `jt sync --json` (or `--run-jobs`) |
 | Preview history cleanup (writes nothing) | `jt maintenance prune --dry-run --json` |
 | Delete old history, then VACUUM | `jt maintenance prune --json` |
+
+`jt add <URL> --appeal N --application-ease N --salary-min N --salary-max N` stores those values on the new job. `--appeal` and `--application-ease` are integers 1 through 5. `--salary-min` and `--salary-max` are non-negative annual USD amounts, and the minimum must not exceed the maximum. Omitting the new flags leaves Single_Add on today's path: no score update, no pre-write backup, and the same `{ job, company }` output. Single_Add still fetches the posting page even when title and company were both supplied. Single_Add still errors on duplicates with `A job with this URL is already tracked`.
+
+`jt add --file keepers.jsonl --json` is Batch_Add. `-F` is the same flag as `--file`; the value `-` reads stdin. `--file` cannot be combined with a URL or a single-add flag. `--dry-run` plans without writing (no backup, no CSV refresh) but still resolves metadata, including a page fetch unless the row has both title and company or `--skip-scrape` is set. `--continue-on-error` commits the rows that succeed. `--no-backup` skips the backup. `--skip-scrape` skips the page fetch for every batch row, using a URL-guess title and `Unknown company` when those fields are missing.
+
+A batch uses one transaction, one rotated pre-write backup through `pre_write_backup` unless `--no-backup`, and one CSV refresh after a commit that inserted rows (one CSV rewrite after a committing batch). The backup is taken only when at least one row will still be inserted, from a separate reader while the writer is in the transaction. A rolled-back batch keeps its backup and reports `added` 0. `exists` and `duplicate_in_file` do not roll the batch back. An empty or whitespace-only file exits 0 with `added` 0, `skipped` 0, and `failed` 0 and does not open SQLite.
+
+Batch_Add skips duplicates as `exists` (ok, not a failure), including a duplicate found while inserting, and reports that job's id, status, and `watchDisposition` when it has one. A later row in the same file with the same canonical URL is `duplicate_in_file` (also ok) and is not inserted. A row with both title and company skips the page fetch; description and location then come only from the row. A failed fetch is not a row error. Adds are never auto-favorited. Do not pass `-f` / `--favorite`, and do not write `"favorite": true`, unless the human explicitly asked to favorite. An omitted `favorite` leaves the job not favorite. A status, appeal, ease, salary, or notes value does not favorite the job.
 
 One-target `jt update` returns the same `JobDetail` JSON (or the same human text), refreshes CSV only when data changes, and takes no batch backup. `--dry-run`, `--continue-on-error`, and `--no-backup` are rejected on a single target and write nothing.
 
