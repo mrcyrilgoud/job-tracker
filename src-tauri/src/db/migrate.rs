@@ -270,6 +270,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
       company_stability INTEGER CHECK (company_stability IS NULL OR (typeof(company_stability) = 'integer' AND company_stability BETWEEN 1 AND 5)),
       salary_min INTEGER,
       salary_max INTEGER,
+      watch_prune_edit_tracked INTEGER NOT NULL DEFAULT 0,
       CHECK (salary_min IS NULL OR salary_min >= 0),
       CHECK (salary_max IS NULL OR salary_max >= 0),
       CHECK (salary_min IS NULL OR salary_max IS NULL OR salary_min <= salary_max)
@@ -474,6 +475,21 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         conn.execute("ALTER TABLE jobs ADD COLUMN watch_filtered INTEGER", [])?;
     }
 
+    // Existing discoveries stay legacy (0). Do not backfill them to 1.
+    // `CREATE TABLE IF NOT EXISTS` does not add the column to a version-1
+    // jobs table, so check before ALTER. Restart the desktop and replace any
+    // active old runner before the first destructive watch prune so older
+    // sync code cannot bypass tombstones.
+    let has_watch_prune_edit_tracked = table_columns
+        .iter()
+        .any(|name| name == "watch_prune_edit_tracked");
+    if !has_watch_prune_edit_tracked {
+        conn.execute(
+            "ALTER TABLE jobs ADD COLUMN watch_prune_edit_tracked INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+
     // Watchlist job filtering: nullable per-watch FilterCriteria JSON. NULL
     // means inherit the global criteria. Additive, idempotent, no data loss.
     let watch_columns = conn
@@ -592,6 +608,25 @@ pub fn migrate(conn: &Connection) -> Result<()> {
     crate::filtering::resolver::migrate_legacy_settings(conn)
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
+    // Schema version 2. Idempotent: a version-1 database gains the table and
+    // index, and a second migrate does not fail if they already exist.
+    // Restart the desktop and replace any active old runner before the first
+    // destructive watch prune so older sync code cannot bypass tombstones.
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS watch_prune_tombstones (
+          canonical_url TEXT PRIMARY KEY NOT NULL,
+          source TEXT,
+          source_external_id TEXT,
+          company_id TEXT,
+          disposition TEXT NOT NULL,
+          pruned_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS watch_prune_tombstones_source_ext_idx
+          ON watch_prune_tombstones(source, source_external_id);
+        "#,
+    )?;
+
     // Never mark a partially completed migration current.
     conn.pragma_update(None, "user_version", super::SCHEMA_VERSION)?;
 
@@ -669,6 +704,16 @@ mod tests {
         assert!(cols.contains(&"watch_filtered".to_string()));
         assert!(cols.contains(&"appeal".to_string()));
         assert!(cols.contains(&"application_ease".to_string()));
+        assert!(cols.contains(&"watch_prune_edit_tracked".to_string()));
+        assert_eq!(
+            conn.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'watch_prune_tombstones'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
+            1
+        );
 
         let watch_cols = conn
             .prepare("PRAGMA table_info(company_watches)")
@@ -704,6 +749,22 @@ mod tests {
             cols.iter()
                 .filter(|name| *name == "application_ease")
                 .count(),
+            1
+        );
+        assert_eq!(
+            cols.iter()
+                .filter(|name| *name == "watch_prune_edit_tracked")
+                .count(),
+            1
+        );
+        assert_eq!(
+            conn.query_row::<i64, _, _>(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE name = 'watch_prune_tombstones_source_ext_idx'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap(),
             1
         );
 

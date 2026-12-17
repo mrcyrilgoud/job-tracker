@@ -886,8 +886,8 @@ fn read_apply_text(file: &Path) -> AppResult<String> {
 /// Uses SQLite's online backup API. A raw copy of `db` + `-wal` + `-shm`
 /// while this connection (or the GUI) has the file open can miss WAL frames
 /// or restore a stale `-shm` index. The snapshot is one file and does not
-/// need sidecars. A failure deletes the partial file and returns before the
-/// caller opens a transaction.
+/// need sidecars. Backups are staged and published under a shared file lock.
+/// A failed copy leaves the previous snapshot intact.
 pub(crate) fn backup_db_once(conn: &Connection, paths: &DataPaths) -> AppResult<PathBuf> {
     let dir = paths.data_dir.join("backups");
     std::fs::create_dir_all(&dir).map_err(|err| {
@@ -896,14 +896,20 @@ pub(crate) fn backup_db_once(conn: &Connection, paths: &DataPaths) -> AppResult<
             dir.display()
         ))
     })?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(paths.data_dir.join(".cli-backup.lock"))?;
+    fs2::FileExt::lock_exclusive(&lock)?;
     let stamp = chrono::Utc::now().format("%Y-%m-%dT%H-%M-%SZ").to_string();
     let dest = unique_backup_path(&dir, &stamp)?;
-    if let Err(err) = copy_consistent_snapshot(conn, &dest) {
-        // The previous backup is left alone on failure.
-        remove_partial_backup(&dest);
-        return Err(err);
-    }
-    // Only after the new snapshot is complete: keep just the newest one.
+    let staging = tempfile::Builder::new()
+        .prefix(".cli-backup-")
+        .tempdir_in(&dir)?;
+    let snapshot = staging.path().join("snapshot.db");
+    copy_consistent_snapshot(conn, &snapshot)?;
+    std::fs::rename(&snapshot, &dest)?;
     remove_older_cli_backups(&dir, &dest);
     Ok(dest)
 }
@@ -2633,6 +2639,11 @@ pub async fn handle_watches(
             } else if !quiet {
                 println!("✓ Sync cycle completed successfully.");
             }
+        }
+        Some(WatchCommands::Prune(_)) => {
+            return Err(AppError::from(
+                "jt watches prune must open its read-only preview before any writer",
+            ));
         }
     }
     Ok(())

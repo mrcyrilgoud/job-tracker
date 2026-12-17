@@ -9,6 +9,7 @@ pub mod output;
 mod performance_tests;
 pub mod project;
 pub(crate) mod read;
+pub mod watch_prune;
 
 use std::io::IsTerminal;
 
@@ -72,11 +73,29 @@ pub const SCORE_IMPORT_FAILED_CODE: &str = "score_import_failed";
 /// add a second JSON error object (`--quiet --json` is only that summary).
 pub const BATCH_UPDATE_FAILED_CODE: &str = "batch_update_failed";
 
+/// A watch prune already printed its one summary, including after a committed
+/// delete whose CSV refresh, VACUUM, or footprint measurement failed.
+pub const WATCH_PRUNE_POST_COMMIT_FAILED_CODE: &str = "watch_prune_post_commit_failed";
+
 /// True when the command already printed the only JSON object the caller
 /// should see. Backup I/O failures and one-target update errors stay false so
 /// they still get the normal error envelope.
 pub fn suppresses_followup_json_error(code: &str) -> bool {
-    matches!(code, SCORE_IMPORT_FAILED_CODE | BATCH_UPDATE_FAILED_CODE)
+    matches!(
+        code,
+        SCORE_IMPORT_FAILED_CODE | BATCH_UPDATE_FAILED_CODE | WATCH_PRUNE_POST_COMMIT_FAILED_CODE
+    )
+}
+
+/// Text for the stderr `Error:` line. A watch-prune post-commit failure already
+/// printed its summary, so this is the recovery message rather than `code:category`.
+pub fn cli_error_text(error: &crate::error::AppError) -> String {
+    let parts = error.code_parts();
+    if parts.code == WATCH_PRUNE_POST_COMMIT_FAILED_CODE {
+        parts.message
+    } else {
+        error.to_string()
+    }
 }
 
 /// Exit status for a CLI failure. `jt exists` uses 2 so exit 1 stays reserved
@@ -330,15 +349,29 @@ pub async fn run_cli(cli: Cli) -> AppResult<i32> {
             let conn = open_cli_read_connection(&paths, json, quiet)?;
             handlers::handle_stats(&conn, json)?;
         }
-        Commands::Watches(args) => {
-            let reading = matches!(args.command, None | Some(args::WatchCommands::List(_)));
-            let mut conn = if reading {
-                open_cli_read_connection(&paths, json, quiet)?
-            } else {
-                open_cli_connection_for_command(&paths, json, quiet)?
-            };
-            handlers::handle_watches(&mut conn, &paths, args.command, json, quiet).await?;
-        }
+        Commands::Watches(args) => match args.command {
+            // Preview opens its own read-only connection before any Watches
+            // writer. Do not fall through to handle_watches.
+            Some(args::WatchCommands::Prune(prune_args)) => {
+                let stdin_is_terminal = std::io::stdin().is_terminal();
+                watch_prune::handle_watch_prune(
+                    &paths,
+                    &prune_args,
+                    json,
+                    quiet,
+                    stdin_is_terminal,
+                )?;
+            }
+            command => {
+                let reading = matches!(command, None | Some(args::WatchCommands::List(_)));
+                let mut conn = if reading {
+                    open_cli_read_connection(&paths, json, quiet)?
+                } else {
+                    open_cli_connection_for_command(&paths, json, quiet)?
+                };
+                handlers::handle_watches(&mut conn, &paths, command, json, quiet).await?;
+            }
+        },
         Commands::Sync(_) => {
             let _conn = open_cli_connection_for_command(&paths, json, quiet)?;
             handlers::handle_sync(&paths, json, quiet).await?;
@@ -918,7 +951,7 @@ mod tests {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, crate::db::SCHEMA_VERSION);
         let columns: Vec<String> = conn
             .prepare("PRAGMA table_info(jobs)")
             .unwrap()
@@ -3075,6 +3108,62 @@ mod tests {
         assert_eq!(remaining, vec![second]);
     }
 
+    #[test]
+    fn concurrent_backups_publish_one_complete_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        let conn = Connection::open(&paths.db_path).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch("CREATE TABLE t(v TEXT); INSERT INTO t VALUES ('snapshot');")
+            .unwrap();
+        let first = handlers::backup_db_once(&conn, &paths).unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(paths.data_dir.join(".cli-backup.lock"))
+            .unwrap();
+        fs2::FileExt::lock_exclusive(&lock).unwrap();
+        let (ready, started) = std::sync::mpsc::channel();
+        let (completed, results) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let paths = paths.clone();
+                let ready = ready.clone();
+                let completed = completed.clone();
+                std::thread::spawn(move || {
+                    let conn = Connection::open(&paths.db_path).unwrap();
+                    ready.send(()).unwrap();
+                    completed
+                        .send(handlers::backup_db_once(&conn, &paths))
+                        .unwrap();
+                })
+            })
+            .collect();
+        started.recv().unwrap();
+        started.recv().unwrap();
+        assert!(results
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err());
+        assert_eq!(backup_main_files(&paths), vec![first]);
+        drop(lock);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        let completed = [
+            results.recv().unwrap().unwrap(),
+            results.recv().unwrap().unwrap(),
+        ];
+        assert_ne!(completed[0], completed[1]);
+        let remaining = backup_main_files(&paths);
+        assert_eq!(remaining.len(), 1);
+        assert!(completed.contains(&remaining[0]));
+        let conn = Connection::open(&remaining[0]).unwrap();
+        let saved: String = conn
+            .query_row("SELECT v FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, "snapshot");
+    }
+
     #[cfg(unix)]
     #[test]
     fn failed_backup_keeps_the_previous_backup() {
@@ -3250,8 +3339,24 @@ mod tests {
         assert!(super::suppresses_followup_json_error(
             super::SCORE_IMPORT_FAILED_CODE
         ));
+        assert!(super::suppresses_followup_json_error(
+            super::WATCH_PRUNE_POST_COMMIT_FAILED_CODE
+        ));
         assert!(!super::suppresses_followup_json_error("error"));
         assert!(!super::suppresses_followup_json_error("io"));
+        let ordinary = crate::error::AppError::from("database not found");
+        assert_eq!(super::cli_error_text(&ordinary), ordinary.to_string());
+        let post_commit = crate::error::AppError::coded(
+            super::WATCH_PRUNE_POST_COMMIT_FAILED_CODE,
+            "summary",
+            "1 deletion(s) already committed\nRepair the jobs CSV from the database: jt watches prune --refresh-csv-only",
+        );
+        assert_eq!(
+            super::cli_error_text(&post_commit),
+            post_commit.code_parts().message
+        );
+        assert!(super::cli_error_text(&post_commit).contains("already committed"));
+        assert_ne!(super::cli_error_text(&post_commit), post_commit.to_string());
     }
 
     #[test]

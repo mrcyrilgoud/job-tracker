@@ -3,10 +3,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{Datelike, Local, Timelike};
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::ats::usable_external_id;
 use crate::company_scores::{
     company_scores_with_citations, write_company_scores, OptionalField, ScoreSource,
 };
 use crate::error::{map_sqlite, AppError, AppResult};
+use crate::jobs::board_discovery::discover_from_url;
 use crate::jobs::metadata::{resolve_job_metadata, JobMetadata};
 use crate::models::{
     checked_appeal, checked_application_ease, checked_company_stability,
@@ -236,6 +238,59 @@ pub fn create_job_from_url_with_careers(
     }
 }
 
+/// Provider and posting ID from the offline board parser, when the URL is a
+/// recognized Greenhouse, Lever, or Ashby posting. Parser misses and errors
+/// fall back to canonical-URL tombstone clearing; unrecognized URLs are not
+/// assigned a guessed ID.
+fn recognized_ats_posting_identity(raw_url: &str) -> Option<(String, String)> {
+    let board = discover_from_url(raw_url).ok()?.board?;
+    let posting_id = usable_external_id(board.posting_id.as_deref()?)?;
+    Some((board.provider, posting_id.to_owned()))
+}
+
+pub(crate) fn watch_prune_blocks_posting(
+    conn: &Connection,
+    canonical_url: &str,
+    provider: Option<&str>,
+    external_id: Option<&str>,
+) -> AppResult<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+           SELECT 1 FROM watch_prune_tombstones
+           WHERE canonical_url = ?1 OR (source = ?2 AND source_external_id = ?3))",
+        params![canonical_url, provider, external_id],
+        |row| row.get(0),
+    )
+    .map_err(map_sqlite)
+}
+
+pub(crate) fn watch_prune_blocks_url(conn: &Connection, url: &str) -> AppResult<bool> {
+    let canonical_url = normalize_canonical_url(url).map_err(AppError::from)?;
+    let identity = recognized_ats_posting_identity(url);
+    watch_prune_blocks_posting(
+        conn,
+        &canonical_url,
+        identity.as_ref().map(|(provider, _)| provider.as_str()),
+        identity.as_ref().map(|(_, id)| id.as_str()),
+    )
+}
+
+fn clear_watch_prune_tombstones(
+    conn: &Connection,
+    canonical_url: &str,
+    raw_url: &str,
+) -> AppResult<()> {
+    let identity = recognized_ats_posting_identity(raw_url);
+    let (provider, external_id) = identity.unzip();
+    conn.execute(
+        "DELETE FROM watch_prune_tombstones
+         WHERE canonical_url = ?1 OR (source = ?2 AND source_external_id = ?3)",
+        params![canonical_url, provider, external_id],
+    )
+    .map_err(map_sqlite)?;
+    Ok(())
+}
+
 fn create_job_from_url_with_careers_inner(
     conn: &Connection,
     url: &str,
@@ -260,6 +315,11 @@ fn create_job_from_url_with_careers_inner(
     if existing.is_some() {
         return Err(AppError::from("A job with this URL is already tracked"));
     }
+
+    // Explicit create is the only path that forgets a prune tombstone. A
+    // recognized provider posting ID also clears a tombstone whose canonical
+    // URL is stale but whose provider and posting ID still match.
+    clear_watch_prune_tombstones(conn, &canonical_url, url)?;
 
     let company_name = company_name
         .map(str::trim)
@@ -1803,6 +1863,16 @@ pub fn update_job(
     }
 }
 
+/// Recorded in the same transaction as an effective user edit of job-level
+/// fields on a `new` or `dismissed` watch discovery. Company-wide scores, the
+/// legacy stability cache, and automated watch or posting-check writers do not
+/// emit it.
+const WATCH_DISCOVERY_EDITED: &str = "watch_discovery_edited";
+
+fn pending_or_dismissed_discovery(disposition: Option<&str>) -> bool {
+    matches!(disposition, Some("new") | Some("dismissed"))
+}
+
 fn update_job_inner(
     conn: &Connection,
     job_id: &str,
@@ -1943,6 +2013,25 @@ fn update_job_inner(
         None => existing.application_ease,
     };
     let cache_update = destination_cache;
+    // Compare the values about to be stored, not the raw request. A clear
+    // (`Some(None)`) differs from a stored value; a repeat of the stored value
+    // does not. Company scores and `jobs.company_stability` cache repairs are
+    // omitted: they are not editable job fields.
+    let job_fields_changed = title != existing.title
+        || company_id != existing.company_id
+        || next_url != existing.url
+        || next_canonical != existing.canonical_url
+        || next_status != existing.status
+        || next_applied != existing.applied_at
+        || notes != existing.notes
+        || description != existing.description
+        || location != existing.location
+        || is_new != existing.is_new_from_watch
+        || is_fav != existing.is_favorite
+        || salary_min != existing.salary_min
+        || salary_max != existing.salary_max
+        || appeal != existing.appeal
+        || application_ease != existing.application_ease;
 
     if let Some(cache_value) = cache_update {
         conn.execute(
@@ -2052,6 +2141,20 @@ fn update_job_inner(
         )
         .map_err(map_sqlite)?;
         delete_untracked_empty_company(conn, &existing.company_id)?;
+    }
+
+    if job_fields_changed && pending_or_dismissed_discovery(existing.watch_disposition.as_deref()) {
+        conn.execute(
+            "INSERT INTO job_events (id, job_id, type, note, occurred_at) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                create_id(),
+                job_id,
+                WATCH_DISCOVERY_EDITED,
+                "Edited watch discovery",
+                timestamp
+            ],
+        )
+        .map_err(map_sqlite)?;
     }
 
     get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found after update"))
@@ -2173,6 +2276,11 @@ pub fn approve_watch_job(conn: &Connection, job_id: &str) -> AppResult<Job> {
 }
 
 /// Dismiss a pending watch discovery so sync will not recreate it.
+///
+/// The dismissed row stays in `jobs`, which is what stops the next board sync
+/// from inserting it again. Watch prune deletes that row and records a
+/// tombstone instead. Sync then skips a new insert when the canonical URL or
+/// the provider posting ID matches, and only an explicit create clears it.
 pub fn dismiss_watch_job(conn: &Connection, job_id: &str) -> AppResult<Job> {
     let existing = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     if !existing.is_new_from_watch {
@@ -7066,5 +7174,533 @@ mod task_24_tests {
                 Err(error) => assert!(error.to_string().contains("stability"), "{error}"),
             }
         }
+    }
+
+    fn discovery_edit_count(conn: &Connection, job_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM job_events WHERE job_id = ?1 AND type = 'watch_discovery_edited'",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn edit_tracked(conn: &Connection, job_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT watch_prune_edit_tracked FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    fn event_count(conn: &Connection, job_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM job_events WHERE job_id = ?1",
+            params![job_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
+    /// Manual creates stay legacy (`watch_prune_edit_tracked = 0`). Disposition
+    /// is what makes `update_job` treat the row as a discovery.
+    fn mark_discovery(conn: &Connection, job_id: &str, disposition: &str) {
+        let is_new = i64::from(disposition == "new");
+        conn.execute(
+            "UPDATE jobs SET source = 'greenhouse', watch_disposition = ?1, is_new_from_watch = ?2, posting_state = 'active' WHERE id = ?3",
+            params![disposition, is_new, job_id],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn discovery_user_edits_record_watch_discovery_edited_for_each_job_field() {
+        let conn = connection();
+        let job = create_role(&conn, "edit-fields", "Edit Co");
+        mark_discovery(&conn, &job.id, "new");
+        assert_eq!(edit_tracked(&conn, &job.id), 0);
+
+        let titled = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                title: Some("Renamed role".into()),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(titled.job.title, "Renamed role");
+        assert_eq!(titled.job.url, job.url);
+        assert_eq!(titled.job.location, job.location);
+        assert!(!titled.job.is_favorite);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 1);
+        assert!(titled
+            .events
+            .iter()
+            .any(|event| event.event_type == WATCH_DISCOVERY_EDITED));
+        assert_eq!(edit_tracked(&conn, &job.id), 0);
+
+        let next_url = "https://example.com/task-24/edit-fields-moved";
+        let relocated = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                url: Some(next_url.into()),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(relocated.job.url, next_url);
+        assert_eq!(relocated.job.title, "Renamed role");
+        assert_eq!(discovery_edit_count(&conn, &job.id), 2);
+
+        let located = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                location: Some(Some("Austin, TX".into())),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(located.job.location.as_deref(), Some("Austin, TX"));
+        assert_eq!(located.job.url, next_url);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 3);
+
+        let cleared = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                location: Some(None),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cleared.job.location, None);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 4);
+
+        let scored = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                appeal: Some(Some(4)),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scored.job.appeal, Some(4));
+        assert!(!scored.job.is_favorite);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 5);
+        let unscored = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                appeal: Some(None),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(unscored.job.appeal, None);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 6);
+        assert_eq!(edit_tracked(&conn, &job.id), 0);
+    }
+
+    #[test]
+    fn dismissed_discovery_edit_records_the_event_and_rolls_back_with_the_update() {
+        let conn = connection();
+        let job = create_role(&conn, "edit-dismissed", "Edit Co");
+        mark_discovery(&conn, &job.id, "dismissed");
+        let original_title = job.title.clone();
+
+        conn.execute_batch("BEGIN").unwrap();
+        update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                title: Some("Dismissed rename".into()),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(discovery_edit_count(&conn, &job.id), 1);
+        conn.execute_batch("ROLLBACK").unwrap();
+
+        let restored = get_job_by_id(&conn, &job.id).unwrap().unwrap();
+        assert_eq!(restored.title, original_title);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 0);
+        assert_eq!(edit_tracked(&conn, &job.id), 0);
+    }
+
+    #[test]
+    fn discovery_noop_preserves_timestamps_and_writes_no_edit_event() {
+        let conn = connection();
+        let job = create_role(&conn, "edit-noop", "Edit Co");
+        mark_discovery(&conn, &job.id, "new");
+        let before = get_job_by_id(&conn, &job.id).unwrap().unwrap();
+        let events_before = event_count(&conn, &job.id);
+
+        let after = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                title: Some(before.title.clone()),
+                url: Some(before.url.clone()),
+                location: Some(before.location.clone()),
+                appeal: Some(before.appeal),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(after.job.updated_at, before.updated_at);
+        assert_eq!(after.job.created_at, before.created_at);
+        assert_eq!(event_count(&conn, &job.id), events_before);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 0);
+        assert!(!after.job.is_favorite);
+    }
+
+    #[test]
+    fn company_scores_and_cache_repair_do_not_record_a_discovery_edit() {
+        let conn = connection();
+        let job = create_role(&conn, "edit-scores", "Score Co");
+        mark_discovery(&conn, &job.id, "new");
+        let events_before = event_count(&conn, &job.id);
+
+        update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                company_stability: Some(Some(4)),
+                company_stability_rationale: Some(Some("steady revenue".into())),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                employment_stability: Some(Some(3)),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(discovery_edit_count(&conn, &job.id), 0);
+        assert_eq!(edit_tracked(&conn, &job.id), 0);
+
+        conn.execute(
+            "UPDATE jobs SET company_stability = 1 WHERE id = ?1",
+            params![job.id],
+        )
+        .unwrap();
+        let repaired = update_job(
+            &conn,
+            &job.id,
+            UpdateJobInput {
+                company_stability: Some(Some(4)),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(repaired.job.company_stability, Some(4));
+        assert_eq!(repaired.job.title, job.title);
+        assert!(!repaired.job.is_favorite);
+        assert_eq!(discovery_edit_count(&conn, &job.id), 0);
+        let cached: i64 = conn
+            .query_row(
+                "SELECT company_stability FROM jobs WHERE id = ?1",
+                params![job.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cached, 4);
+        assert!(event_count(&conn, &job.id) >= events_before);
+    }
+
+    #[test]
+    fn saved_and_manual_job_edits_do_not_record_a_discovery_edit() {
+        let conn = connection();
+        let saved = create_role(&conn, "edit-saved", "Saved Co");
+        mark_discovery(&conn, &saved.id, "saved");
+        update_job(
+            &conn,
+            &saved.id,
+            UpdateJobInput {
+                title: Some("Saved rename".into()),
+                location: Some(Some("Remote".into())),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(discovery_edit_count(&conn, &saved.id), 0);
+
+        let manual = create_role(&conn, "edit-manual", "Manual Co");
+        assert!(get_job_by_id(&conn, &manual.id)
+            .unwrap()
+            .unwrap()
+            .watch_disposition
+            .is_none());
+        update_job(
+            &conn,
+            &manual.id,
+            UpdateJobInput {
+                title: Some("Manual rename".into()),
+                url: Some("https://example.com/task-24/edit-manual-moved".into()),
+                ..UpdateJobInput::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(discovery_edit_count(&conn, &manual.id), 0);
+        assert_eq!(edit_tracked(&conn, &manual.id), 0);
+    }
+
+    #[test]
+    fn automatic_watch_actions_and_posting_checks_do_not_record_a_discovery_edit() {
+        use crate::jobs::posting_check::classify::classify;
+        use crate::jobs::posting_check::evidence::CheckEvidence;
+        use crate::jobs::posting_check::persist::apply_classified_check;
+
+        let conn = connection();
+        let job = create_role(&conn, "edit-auto", "Auto Co");
+        mark_discovery(&conn, &job.id, "new");
+
+        dismiss_watch_job(&conn, &job.id).unwrap();
+        conn.execute(
+            "UPDATE jobs SET status = 'closed' WHERE id = ?1",
+            params![job.id],
+        )
+        .unwrap();
+        reset_dismissed_watch_job(&conn, &job.id).unwrap();
+        save_open_watch_job(&conn, &job.id).unwrap();
+        assert_eq!(discovery_edit_count(&conn, &job.id), 0);
+
+        let approved = create_role(&conn, "edit-approve", "Auto Co");
+        mark_discovery(&conn, &approved.id, "new");
+        approve_watch_job(&conn, &approved.id).unwrap();
+        assert_eq!(discovery_edit_count(&conn, &approved.id), 0);
+
+        let check_job = create_role(&conn, "edit-check", "Auto Co");
+        mark_discovery(&conn, &check_job.id, "new");
+        let mut evidence = CheckEvidence::new(&check_job.url, "2026-06-01T00:00:00.000Z");
+        evidence.http_status = Some(404);
+        let classification = classify(&evidence);
+        apply_classified_check(&conn, None, &check_job.id, &evidence, &classification).unwrap();
+        let state_changes: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE job_id = ?1 AND type = 'posting_state_changed'",
+                params![check_job.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_changes, 1);
+        assert_eq!(discovery_edit_count(&conn, &check_job.id), 0);
+        assert_eq!(edit_tracked(&conn, &check_job.id), 0);
+    }
+}
+
+#[cfg(test)]
+mod watch_prune_tombstone_tests {
+    use super::*;
+    use crate::db::migrate::migrate;
+    use rusqlite::{params, Connection};
+
+    fn connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        conn
+    }
+
+    fn upsert_tombstone(
+        conn: &Connection,
+        canonical_url: &str,
+        source: Option<&str>,
+        source_external_id: Option<&str>,
+        disposition: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO watch_prune_tombstones (
+                canonical_url, source, source_external_id, company_id, disposition, pruned_at
+             ) VALUES (?1, ?2, ?3, 'co', ?4, '2026-12-01T00:00:00.000Z')
+             ON CONFLICT(canonical_url) DO UPDATE SET
+                source = excluded.source,
+                source_external_id = excluded.source_external_id,
+                disposition = excluded.disposition,
+                pruned_at = excluded.pruned_at",
+            params![canonical_url, source, source_external_id, disposition],
+        )
+        .unwrap();
+    }
+
+    fn tombstone_urls(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT canonical_url FROM watch_prune_tombstones ORDER BY canonical_url")
+            .unwrap();
+        let rows = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap();
+        rows
+    }
+
+    fn add(conn: &Connection, url: &str) -> AppResult<(Job, Company)> {
+        create_job_from_url_with_careers(
+            conn,
+            url,
+            "Added role",
+            Some("Acme"),
+            Some("wishlist"),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn explicit_create_clears_the_matching_canonical_tombstone_only() {
+        let conn = connection();
+        let url = "https://boards.greenhouse.io/acme/jobs/5202369008";
+        let canonical = normalize_canonical_url(url).unwrap();
+        let unrelated = normalize_canonical_url("https://jobs.lever.co/other/abc-999").unwrap();
+        upsert_tombstone(
+            &conn,
+            &canonical,
+            Some("greenhouse"),
+            Some("5202369008"),
+            "new",
+        );
+        upsert_tombstone(
+            &conn,
+            &unrelated,
+            Some("lever"),
+            Some("abc-999"),
+            "dismissed",
+        );
+
+        let (job, _) = add(&conn, url).unwrap();
+        assert_eq!(job.canonical_url, canonical);
+        assert_eq!(tombstone_urls(&conn), vec![unrelated]);
+    }
+
+    #[test]
+    fn explicit_create_clears_a_stale_url_when_the_provider_posting_id_matches() {
+        let conn = connection();
+        let old_url = "https://boards.greenhouse.io/acme/jobs/5202369008";
+        let new_url = "https://job-boards.greenhouse.io/acme/jobs/5202369008";
+        let old_canonical = normalize_canonical_url(old_url).unwrap();
+        let new_canonical = normalize_canonical_url(new_url).unwrap();
+        assert_ne!(old_canonical, new_canonical);
+        let unrelated = normalize_canonical_url("https://jobs.ashbyhq.com/other/keep-me").unwrap();
+        upsert_tombstone(
+            &conn,
+            &old_canonical,
+            Some("greenhouse"),
+            Some("5202369008"),
+            "new",
+        );
+        upsert_tombstone(
+            &conn,
+            &unrelated,
+            Some("ashby"),
+            Some("keep-me"),
+            "dismissed",
+        );
+
+        let (job, _) = add(&conn, new_url).unwrap();
+        assert_eq!(job.canonical_url, new_canonical);
+        assert_eq!(tombstone_urls(&conn), vec![unrelated]);
+    }
+
+    #[test]
+    fn custom_url_clears_only_a_matching_canonical_tombstone() {
+        let conn = connection();
+        let url = "https://example.com/careers/role";
+        let canonical = normalize_canonical_url(url).unwrap();
+        let unrelated =
+            normalize_canonical_url("https://boards.greenhouse.io/other/jobs/999").unwrap();
+        upsert_tombstone(&conn, &canonical, None, None, "new");
+        upsert_tombstone(
+            &conn,
+            &unrelated,
+            Some("greenhouse"),
+            Some("999"),
+            "dismissed",
+        );
+
+        add(&conn, url).unwrap();
+        assert_eq!(tombstone_urls(&conn), vec![unrelated]);
+    }
+
+    #[test]
+    fn unrecognized_provider_url_does_not_guess_a_posting_id() {
+        let conn = connection();
+        let url = "https://boards.greenhouse.io/acme";
+        let canonical = normalize_canonical_url(url).unwrap();
+        let guessed =
+            normalize_canonical_url("https://boards.greenhouse.io/elsewhere/jobs/acme").unwrap();
+        assert!(discover_from_url(url).is_err());
+        upsert_tombstone(&conn, &canonical, Some("greenhouse"), Some("acme"), "new");
+        upsert_tombstone(
+            &conn,
+            &guessed,
+            Some("greenhouse"),
+            Some("acme"),
+            "dismissed",
+        );
+
+        let (job, _) = add(&conn, url).unwrap();
+        assert_eq!(job.canonical_url, canonical);
+        assert_eq!(tombstone_urls(&conn), vec![guessed]);
+    }
+
+    #[test]
+    fn duplicate_create_leaves_the_tombstone_in_place() {
+        let conn = connection();
+        let url = "https://example.com/jobs/already";
+        add(&conn, url).unwrap();
+        let canonical: String = conn
+            .query_row("SELECT canonical_url FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        upsert_tombstone(&conn, &canonical, None, None, "new");
+
+        let error = add(&conn, url).unwrap_err();
+        assert_eq!(error.to_string(), "A job with this URL is already tracked");
+        assert_eq!(tombstone_urls(&conn), vec![canonical]);
+    }
+
+    #[test]
+    fn failed_create_rolls_back_the_tombstone_delete() {
+        let conn = connection();
+        let url = "https://boards.greenhouse.io/acme/jobs/99";
+        let canonical = normalize_canonical_url(url).unwrap();
+        let unrelated = normalize_canonical_url("https://jobs.lever.co/other/stay").unwrap();
+        upsert_tombstone(&conn, &canonical, Some("greenhouse"), Some("99"), "new");
+        upsert_tombstone(&conn, &unrelated, Some("lever"), Some("stay"), "dismissed");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER reject_forced_create BEFORE INSERT ON jobs
+             WHEN NEW.canonical_url = '{canonical}'
+             BEGIN
+               SELECT RAISE(ABORT, 'forced create failure');
+             END;"
+        ))
+        .unwrap();
+
+        let error = add(&conn, url).unwrap_err();
+        assert!(
+            error.to_string().contains("forced create failure"),
+            "{error}"
+        );
+        let mut left = tombstone_urls(&conn);
+        left.sort();
+        let mut expected = vec![canonical, unrelated];
+        expected.sort();
+        assert_eq!(left, expected);
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 0);
     }
 }

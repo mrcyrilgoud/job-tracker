@@ -213,9 +213,9 @@ pub enum MaintenanceCommands {
         name = "prune",
         about = "Delete old run, snapshot and check-evidence history, then shrink the database",
         long_about = "Delete history older than --keep-days from run history (runs + run_postings), careers_page_snapshots and posting_check_evidence, then checkpoint the WAL and VACUUM.\n\n\
-Only those history tables are touched. Jobs, job events (status history), companies, watches, notes and settings are never deleted. The newest row per entity is always kept: the newest terminal run, the newest careers snapshot per company, and per job the newest evidence row plus the newest conclusive (active/closed) one. Runs that are still active are never deleted. --keep-runs additionally caps how many terminal runs are kept (default 50, the same cap the app already applies after each run).\n\n\
+Only those history tables are touched. Jobs, job events (status history), companies, watches, notes and settings are never deleted. The newest row per entity is always kept: the newest terminal run, the newest careers snapshot per company, and per job the newest evidence row plus the newest conclusive (active/closed) one. Runs that are still active are never deleted. --keep-runs additionally caps how many terminal runs are kept (default 10, the same cap the app already applies after each run).\n\n\
 One transaction. Unless --dry-run or --no-backup, one pre-write snapshot is taken into <data-dir>/backups/ (older snapshots there are removed so only the newest remains). --dry-run reports what would be deleted and writes nothing. --no-vacuum skips the VACUUM (and its WAL truncate).\n\n\
-The background sync also runs this automatically at most once every 24 hours with the default policy; it VACUUMs at most weekly, and only when at least 16 MiB is reclaimable.",
+History prune runs automatically at most once every 24 hours with the default policy (30 days, 10 runs). VACUUM is evaluated independently on LaunchAgent and CLI runs even when that prune is skipped: 7-day cooldown, at least 16 MiB of free pages, and the timestamp is stored only after success so a failed VACUUM can be retried. Desktop runs never VACUUM automatically. A manual prune without --no-vacuum still VACUUMs every time.",
         after_help = "Examples:\n  \
 jt maintenance prune --dry-run --json\n  \
 jt maintenance prune --keep-days 14 --keep-runs 24\n  \
@@ -236,7 +236,7 @@ pub struct PruneArgs {
 
     #[arg(
         long,
-        default_value_t = 50,
+        default_value_t = 10,
         value_parser = clap::value_parser!(u32).range(1..=100000),
         help = "Keep at most this many terminal runs (newest first)"
     )]
@@ -854,6 +854,170 @@ pub enum WatchCommands {
 
     #[command(name = "sync", about = "Trigger an on-demand sync of all ATS watches")]
     Sync,
+
+    #[command(
+        name = "prune",
+        about = "Preview or delete old untriaged and dismissed watch discoveries",
+        long_about = WATCH_PRUNE_LONG_ABOUT,
+        after_help = "Examples:\n  \
+jt watches prune --dry-run --json\n  \
+jt watches prune --include-legacy --dry-run --json\n  \
+jt watches prune --older-than-days 0 --dry-run --json\n  \
+jt watches prune --yes --vacuum --json\n  \
+jt watches prune --refresh-csv-only --json\n  \
+jt watches prune --vacuum-only --yes --json"
+    )]
+    Prune(WatchPruneArgs),
+}
+
+const WATCH_PRUNE_LONG_ABOUT: &str = "\
+Prune new or dismissed Greenhouse, Lever, and Ashby discoveries still on the wishlist. Favorites, applied dates, notes, appeal, application ease, salary, descriptions, attachments, and recorded job events protect a discovery. Only discovery, posting state changes, and dismissal events are allowed.\n\n\
+Legacy rows are protected by default because they may have historical edits that cannot be detected. --include-legacy waives only the edit-tracking check. Confirmation shows counts by disposition, not one line per job. If the CSV has pending edits, sync them before pruning.\n\n\
+Tombstones prevent rediscovery by canonical URL or ATS posting ID. An explicit add clears matching tombstones.\n\n\
+Apply the 10-run cap first, then prune with --vacuum to reclaim both sets of free pages. Use --vacuum-only or --refresh-csv-only to retry a recovery step. Later CLI backups rotate away the prune snapshot. Copy it elsewhere to keep it.";
+
+pub const DEFAULT_WATCH_PRUNE_DAYS: u32 = 30;
+pub const WATCH_PRUNE_MAX_DAYS: u32 = 36500;
+
+/// Comma-separated nonempty subset of `new` and `dismissed`, in first-seen order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchPruneDispositions(pub Vec<String>);
+
+impl WatchPruneDispositions {
+    pub fn values(&self) -> &[String] {
+        &self.0
+    }
+}
+
+pub fn default_watch_prune_dispositions() -> Vec<String> {
+    vec!["new".to_string(), "dismissed".to_string()]
+}
+
+/// Reject `saved`, empty lists, and unknown tokens. Duplicates collapse.
+pub fn parse_watch_prune_dispositions(raw: &str) -> Result<WatchPruneDispositions, String> {
+    if raw.trim().is_empty() {
+        return Err(
+            "disposition must be a nonempty comma-separated subset of new,dismissed".into(),
+        );
+    }
+    let mut out = Vec::new();
+    for token in raw.split(',') {
+        let token = token.trim();
+        if token.is_empty() {
+            return Err(
+                "disposition must be a nonempty comma-separated subset of new,dismissed".into(),
+            );
+        }
+        match token {
+            "new" | "dismissed" => {
+                if !out.iter().any(|existing: &String| existing == token) {
+                    out.push(token.to_string());
+                }
+            }
+            "saved" => {
+                return Err(
+                    "disposition cannot include saved; jt watches prune only accepts new and dismissed"
+                        .into(),
+                );
+            }
+            other => {
+                return Err(format!(
+                    "unknown disposition {other}; expected a comma-separated subset of new,dismissed"
+                ));
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(
+            "disposition must be a nonempty comma-separated subset of new,dismissed".into(),
+        );
+    }
+    Ok(WatchPruneDispositions(out))
+}
+
+/// `jt watches prune` filters and recovery modes.
+///
+/// Age and disposition are `Option` so an omitted flag is the default and is
+/// not an explicit filter. Recovery modes conflict only with flags the user
+/// actually passed.
+#[derive(Debug, Args)]
+pub struct WatchPruneArgs {
+    #[arg(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(u32).range(0..=36500),
+        help = "Discoveries whose created_at is strictly older than this many days (0..=36500, default 30). 0 means any age and applies no created_at cutoff"
+    )]
+    pub older_than_days: Option<u32>,
+
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_parser = parse_watch_prune_dispositions,
+        help = "Comma-separated nonempty subset of new,dismissed (default: new,dismissed). saved is rejected"
+    )]
+    pub disposition: Option<WatchPruneDispositions>,
+
+    #[arg(
+        long,
+        help = "Also consider legacy discoveries that are not edit-tracked. A legacy row may have historical edits that cannot be detected. Every other protection still applies"
+    )]
+    pub include_legacy: bool,
+
+    #[arg(
+        long,
+        help = "Show what would be deleted and write nothing. Does not require --yes. Takes precedence over --vacuum"
+    )]
+    pub dry_run: bool,
+
+    #[arg(
+        short = 'y',
+        long,
+        help = "Delete without prompting. Required with --json, --quiet, or non-terminal stdin when rows would be deleted, and required for --vacuum-only"
+    )]
+    pub yes: bool,
+
+    #[arg(
+        long,
+        help = "Skip the pre-write backup on a confirmed prune. Has no effect on a dry run"
+    )]
+    pub no_backup: bool,
+
+    #[arg(long, help = "VACUUM after committing deletions. Ignored by --dry-run")]
+    pub vacuum: bool,
+
+    #[arg(
+        long,
+        conflicts_with_all = ["vacuum_only", "older_than_days", "disposition", "include_legacy", "dry_run", "no_backup", "vacuum"],
+        help = "Replace the jobs CSV with database values, discarding pending CSV edits. Deletes no jobs and takes no backup"
+    )]
+    pub refresh_csv_only: bool,
+
+    #[arg(
+        long,
+        requires = "yes",
+        conflicts_with_all = ["refresh_csv_only", "older_than_days", "disposition", "include_legacy", "dry_run", "no_backup", "vacuum"],
+        help = "VACUUM without deleting jobs or taking a backup. Requires --yes"
+    )]
+    pub vacuum_only: bool,
+}
+
+impl WatchPruneArgs {
+    pub fn resolved_older_than_days(&self) -> u32 {
+        self.older_than_days.unwrap_or(DEFAULT_WATCH_PRUNE_DAYS)
+    }
+
+    pub fn resolved_dispositions(&self) -> Vec<String> {
+        self.disposition
+            .as_ref()
+            .map(|parsed| parsed.values().to_vec())
+            .unwrap_or_else(default_watch_prune_dispositions)
+    }
+
+    pub fn is_recovery(&self) -> bool {
+        self.refresh_csv_only || self.vacuum_only
+    }
 }
 
 #[derive(Debug, Args)]

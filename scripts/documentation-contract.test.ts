@@ -162,6 +162,57 @@ test("README documents the ordered CSV score columns and import rules", () => {
   );
 });
 
+test("AGENTS and README document the 10-run cap and watch-prune contract", () => {
+  requireText(agents, "defaults: 30 days, 10 runs", "history-retention default");
+  requireText(agents, "keep at most 10 terminal runs", "per-run cap");
+  assert.doesNotMatch(agents, /defaults: 30 days, 50 runs/, "AGENTS still documents a 50-run default");
+  requireText(agents, "even when history prune is skipped", "independent auto-VACUUM gate");
+  requireText(agents, "at least 16 MiB of free pages", "auto-VACUUM free-page threshold");
+  requireText(agents, "The desktop app never auto-VACUUMs", "desktop VACUUM exclusion");
+  requireText(agents, "leaves the last successful cooldown timestamp unchanged", "VACUUM retry after failure");
+  for (const rule of [
+    "greenhouse`, `lever`, or `ashby",
+    "never `saved`",
+    "status` is `wishlist`",
+    "not favorite",
+    "no applied date",
+    "notes are empty",
+    "both salary bounds are unset",
+    "description is empty",
+    "there are no attachments",
+    "`discovered_from_watch`, `posting_state_changed`, or `dismissed_from_watch`",
+    "`watch_discovery_edited`",
+    "`reset_watch_dismissal`",
+    "`created_at`",
+    "`--older-than-days 0` means any age",
+    "`watch_prune_edit_tracked = 0`",
+    "`--include-legacy`",
+    "waives only the edit-tracking check",
+    "`includeLegacy`",
+    "stored canonical URL",
+    "provider plus posting ID",
+    "`jt add --file`",
+    "desktop create",
+    "Widening a watch filter or reopening a posting does not clear a tombstone",
+    "There is no list or forget command",
+    "`jt maintenance prune --no-vacuum --json`",
+    "`jt watches prune --yes --vacuum --json`",
+    "`jt watches prune --vacuum-only --yes --json`",
+    "`jt watches prune --refresh-csv-only --json`",
+    "Background CSV merge preserves tombstones",
+    "Prune blocks before deleting if the jobs CSV has pending edits",
+    "when you intend to discard pending CSV edits",
+    "rotates away the previous snapshot",
+    "replace any active runner still on the old binary",
+  ]) {
+    requireText(agents, rule, "watch-prune AGENTS contract");
+  }
+
+  requireText(readme, "Defaults: --keep-days 30 --keep-runs 10", "README keep-runs default");
+  assert.doesNotMatch(readme, /--keep-runs 50/, "README still documents a 50-run default");
+  requireText(readme, "jt watches prune --dry-run --json", "README watch-prune preview example");
+});
+
 test("AGENTS.md and README.md contain no stale per-job company-stability wording", () => {
   for (const [name, document] of [
     ["AGENTS.md", agents],

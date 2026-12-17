@@ -36,7 +36,7 @@ use crate::error::{map_sqlite, AppError, AppResult};
 use crate::jobs::posting_check::evidence::CheckEvidence;
 
 /// Terminal runs kept by [`prune_history`] (design "Retention").
-pub const DEFAULT_KEEP_RUNS: usize = 50;
+pub const DEFAULT_KEEP_RUNS: usize = 10;
 /// Authoritative evidence rows kept per job, plus the latest conclusive row.
 pub const DEFAULT_KEEP_EVIDENCE_PER_JOB: usize = 20;
 /// Supplementary evidence older than this is deleted.

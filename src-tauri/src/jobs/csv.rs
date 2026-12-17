@@ -3,13 +3,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{map_sqlite, AppError, AppResult};
 use crate::jobs::service::{
     add_job_event, create_job_from_url, get_job_by_id, job_cols, map_job, update_job,
-    UpdateJobInput, JOB_COL_COUNT,
+    watch_prune_blocks_url, UpdateJobInput, JOB_COL_COUNT,
 };
 use crate::models::{is_job_status, Job};
 use crate::util::{normalize_canonical_url, now_iso};
@@ -763,6 +763,17 @@ pub fn import_jobs_csv(
     dry_run: bool,
     mode: ImportMode,
 ) -> AppResult<ImportResult> {
+    import_jobs_csv_inner(db_path, csv_path, content, dry_run, mode, false)
+}
+
+fn import_jobs_csv_inner(
+    db_path: &Path,
+    csv_path: &Path,
+    content: Option<&str>,
+    dry_run: bool,
+    mode: ImportMode,
+    background: bool,
+) -> AppResult<ImportResult> {
     let sync = read_sync_state(csv_path);
     let mode_str = match mode {
         ImportMode::Merge => "merge",
@@ -930,6 +941,11 @@ pub fn import_jobs_csv(
         });
     }
 
+    // Serialize the background tombstone check and the corresponding insert
+    // with prune. Explicit import keeps its existing per-row behavior.
+    let tx = background
+        .then(|| Transaction::new_unchecked(&conn, TransactionBehavior::Immediate))
+        .transpose()?;
     let score_plans = plan_score_cells(&conn, &sync, &csv_rows, &mode, &mut result)?;
     for row in &csv_rows {
         match process_row(
@@ -938,13 +954,11 @@ pub fn import_jobs_csv(
             &mut result,
             &mut seen_job_ids,
             &mut imported_notes,
-            row.row_number,
-            &row.key,
-            row.id.as_deref(),
-            &row.fields,
+            row,
             dry_run,
             &mode,
             score_plans.get(&row.key),
+            background,
         ) {
             Ok(()) => {}
             Err(e) => {
@@ -963,6 +977,9 @@ pub fn import_jobs_csv(
         }
     }
 
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     if !dry_run {
         export_jobs_csv_with_last_import_at(
             &conn,
@@ -981,14 +998,16 @@ fn process_row(
     result: &mut ImportResult,
     seen_job_ids: &mut HashSet<String>,
     imported_notes: &mut HashMap<String, Option<String>>,
-    row_number: usize,
-    key: &str,
-    id: Option<&str>,
-    csv_fields: &EditableFields,
+    row: &ParsedCsvRow,
     dry_run: bool,
     mode: &ImportMode,
     score_plans: Option<&HashMap<String, ScoreCellPlan>>,
+    background: bool,
 ) -> AppResult<()> {
+    let row_number = row.row_number;
+    let key = row.key.as_str();
+    let id = row.id.as_deref();
+    let csv_fields = &row.fields;
     let score_is_apply = |field: &str| {
         matches!(
             score_plans.and_then(|plans| plans.get(field)),
@@ -1013,6 +1032,10 @@ fn process_row(
                 "row": row_number,
                 "message": format!("Invalid status: {}", csv_fields.status)
             }));
+            return Ok(());
+        }
+        if background && watch_prune_blocks_url(conn, &csv_fields.url)? {
+            result.summary.skipped += 1;
             return Ok(());
         }
         if !dry_run {
@@ -1258,28 +1281,27 @@ fn process_row(
     Ok(())
 }
 
+/// A mirror without a matching export timestamp is pending import.
+pub(crate) fn csv_has_external_changes(csv_path: &Path) -> AppResult<bool> {
+    let metadata = match fs::metadata(csv_path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let modified = chrono::DateTime::<chrono::Utc>::from(metadata.modified()?);
+    let exported = read_sync_state(csv_path)
+        .last_export_at
+        .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(&timestamp).ok());
+    Ok(exported.is_none_or(|timestamp| modified != timestamp))
+}
+
 pub fn sync_jobs_csv_with_disk(
     db_path: &Path,
     csv_path: &Path,
 ) -> AppResult<(Option<ImportResult>, ExportResult)> {
-    let conn = open_csv_conn(db_path)?;
-    let sync = read_sync_state(csv_path);
-    let externally_changed = csv_path.exists()
-        && (sync.last_export_at.is_none()
-            || fs::metadata(csv_path)
-                .ok()
-                .and_then(|metadata| metadata.modified().ok())
-                .map(|modified| {
-                    let modified: chrono::DateTime<chrono::Utc> = modified.into();
-                    sync.last_export_at
-                        .as_ref()
-                        .map(|exported| modified.to_rfc3339() > *exported)
-                        .unwrap_or(true)
-                })
-                .unwrap_or(false));
-    if externally_changed {
-        drop(conn);
-        let imported = import_jobs_csv(db_path, csv_path, None, false, ImportMode::Merge)?;
+    if csv_has_external_changes(csv_path)? {
+        let imported =
+            import_jobs_csv_inner(db_path, csv_path, None, false, ImportMode::Merge, true)?;
         let conn = open_csv_conn(db_path)?;
         let exported = ExportResult {
             path: csv_path.display().to_string(),
@@ -1290,6 +1312,7 @@ pub fn sync_jobs_csv_with_disk(
         };
         return Ok((Some(imported), exported));
     }
+    let conn = open_csv_conn(db_path)?;
     let exported = export_jobs_csv(&conn, csv_path, None)?;
     Ok((None, exported))
 }

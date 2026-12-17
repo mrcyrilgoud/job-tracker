@@ -231,7 +231,7 @@ mod tests {
     #[test]
     fn parses_flags_and_defaults() {
         let a = prune_args(&[]);
-        assert_eq!((a.keep_days, a.keep_runs), (30, 50));
+        assert_eq!((a.keep_days, a.keep_runs), (30, 10));
         assert!(!a.dry_run && !a.no_vacuum && !a.no_backup);
         let b = prune_args(&[
             "--keep-days",
@@ -303,5 +303,22 @@ mod tests {
         assert!(err.to_string().contains("backup"), "{err}");
         assert_eq!(count(&conn, "careers_page_snapshots"), 2);
         assert_eq!(count(&conn, "runs"), 2);
+    }
+
+    #[test]
+    fn manual_prune_vacuums_even_when_automatic_gates_would_skip() {
+        let (_t, paths, conn) = fixture();
+        let recent = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        maintenance::set_setting(&conn, maintenance::LAST_VACUUM_KEY, &recent, &recent).unwrap();
+        let free = maintenance::footprint(&conn).unwrap().freelist_bytes;
+        assert!(free < maintenance::AUTO_VACUUM_MIN_FREE_BYTES);
+
+        let report = run_prune(&conn, &paths, &prune_args(&["--no-backup"])).unwrap();
+
+        assert!(report.vacuumed);
+        let stamp = maintenance::get_setting(&conn, maintenance::LAST_VACUUM_KEY)
+            .unwrap()
+            .unwrap();
+        assert_ne!(stamp, recent);
     }
 }

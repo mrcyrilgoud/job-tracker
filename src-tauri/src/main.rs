@@ -32,18 +32,17 @@ fn main() {
                     Ok(0) => {}
                     Ok(code) => std::process::exit(code),
                     Err(e) => {
-                        // Score import and batch summaries are already the JSON
-                        // payload. A second error object would break
-                        // `--quiet --json` printing only that object.
-                        if json
-                            && !job_tracker_lib::cli::suppresses_followup_json_error(
-                                &e.code_parts().code,
-                            )
-                        {
+                        let code = e.code_parts().code;
+                        let summary_printed =
+                            job_tracker_lib::cli::suppresses_followup_json_error(&code);
+                        if json && !summary_printed {
                             job_tracker_lib::cli::output::print_json_error(&e);
                         }
-                        if !quiet {
-                            eprintln!("Error: {e}");
+                        // Watch prune already includes recovery details in its JSON summary.
+                        let watch_prune_json = json
+                            && code == job_tracker_lib::cli::WATCH_PRUNE_POST_COMMIT_FAILED_CODE;
+                        if !quiet && !watch_prune_json {
+                            eprintln!("Error: {}", job_tracker_lib::cli::cli_error_text(&e));
                         }
                         std::process::exit(job_tracker_lib::cli::cli_failure_exit_code(
                             exists_command,

@@ -1,6 +1,13 @@
 //! Time-based history retention (`jt maintenance prune` and the automatic
 //! once-a-day pass after background runs).
 //!
+//! Automatic VACUUM is decided separately from that 24-hour prune gate.
+//! LaunchAgent and CLI runs evaluate it on every automatic pass, including
+//! when pruning is skipped. It still waits 7 days after the last successful
+//! history-maintenance VACUUM and still requires 16 MiB of free pages.
+//! Desktop runs never VACUUM automatically. A manual `jt maintenance prune`
+//! without `--no-vacuum` still VACUUMs every time.
+//!
 //! Only history tables are touched: `runs` + `run_postings`,
 //! `careers_page_snapshots`, and `posting_check_evidence`. Jobs, job events
 //! (status history), companies, watches, reviews, documents and settings are
@@ -27,7 +34,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
-use crate::error::{map_sqlite, AppResult};
+use crate::error::{map_sqlite, AppError, AppResult};
 
 pub const DEFAULT_KEEP_DAYS: u32 = 30;
 /// Same cap the per-run retention already uses.
@@ -235,14 +242,23 @@ fn prune_in_transaction(conn: &Connection, policy: &PrunePolicy) -> AppResult<Pr
 /// Fold the WAL into the main file, then `VACUUM` to give free pages back to
 /// the filesystem, then truncate the WAL again.
 pub fn vacuum(conn: &Connection) -> AppResult<()> {
-    checkpoint(conn, "TRUNCATE")?;
+    truncate_wal(conn)?;
     conn.execute_batch("VACUUM").map_err(map_sqlite)?;
-    checkpoint(conn, "TRUNCATE")
+    truncate_wal(conn)
 }
 
-fn checkpoint(conn: &Connection, mode: &str) -> AppResult<()> {
-    conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()))
-        .map_err(map_sqlite)
+fn truncate_wal(conn: &Connection) -> AppResult<()> {
+    let busy = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .map_err(map_sqlite)?;
+    if busy != 0 {
+        return Err(AppError::from(
+            "WAL checkpoint is busy. Retry VACUUM after the other database operation finishes.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn get_setting(conn: &Connection, key: &str) -> AppResult<Option<String>> {
@@ -280,45 +296,47 @@ fn older_than(setting: Option<String>, now: DateTime<Utc>, age: Duration) -> boo
 /// What the automatic pass did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoOutcome {
-    /// `None` when the once-per-24h gate skipped the pass.
+    /// History rows removed by this pass. `None` when the 24-hour prune gate
+    /// skipped deletion. Vacuum may still have run.
     pub pruned: Option<PruneCounts>,
+    /// Set only after automatic VACUUM finishes and its timestamp is stored.
     pub vacuumed: bool,
 }
 
-/// Automatic pass for background runs: prune with the default policy at most
-/// once per [`AUTO_PRUNE_INTERVAL_HOURS`] (tracked in `app_settings`).
+/// Automatic pass for background runs.
 ///
-/// `VACUUM` rewrites the whole file and blocks other writers while it runs, so
-/// it is only attempted when `allow_vacuum` is set (callers pass `true` only
-/// for the background worker / CLI, never for the desktop app), at most once
-/// per [`AUTO_VACUUM_INTERVAL_DAYS`], and only when at least
-/// [`AUTO_VACUUM_MIN_FREE_BYTES`] of free pages can be reclaimed. Otherwise
-/// the WAL gets a non-blocking `PASSIVE` checkpoint and free pages are simply
-/// reused by later writes.
+/// History pruning stays on the [`AUTO_PRUNE_INTERVAL_HOURS`] gate and stamps
+/// [`LAST_PRUNE_KEY`] only after that prune commits. Automatic VACUUM is then
+/// evaluated whether or not this pass pruned. It runs only when `allow_vacuum`
+/// is set (LaunchAgent and CLI; callers pass `false` for the desktop app), at
+/// least [`AUTO_VACUUM_INTERVAL_DAYS`] after the last successful
+/// history-maintenance VACUUM, and only when free pages are at least
+/// [`AUTO_VACUUM_MIN_FREE_BYTES`]. The vacuum timestamp is written only after
+/// VACUUM returns, so a failure leaves the previous success stamp unchanged.
+///
+/// When a due prune ran and VACUUM was skipped, the WAL gets a non-blocking
+/// `PASSIVE` checkpoint. A skipped prune does not checkpoint by itself.
 pub fn run_auto_maintenance(
     conn: &Connection,
     now: DateTime<Utc>,
     allow_vacuum: bool,
 ) -> AppResult<AutoOutcome> {
-    if !older_than(
+    let mut outcome = AutoOutcome::default();
+
+    let prune_due = older_than(
         get_setting(conn, LAST_PRUNE_KEY)?,
         now,
         Duration::hours(AUTO_PRUNE_INTERVAL_HOURS),
-    ) {
-        return Ok(AutoOutcome::default());
+    );
+    if prune_due {
+        let policy = PrunePolicy::new(DEFAULT_KEEP_DAYS, DEFAULT_KEEP_RUNS, now);
+        let counts = prune_history(conn, &policy, false)?;
+        stamp_prune(conn, now)?;
+        outcome.pruned = Some(counts);
     }
 
-    let policy = PrunePolicy::new(DEFAULT_KEEP_DAYS, DEFAULT_KEEP_RUNS, now);
-    let counts = prune_history(conn, &policy, false)?;
-    stamp_prune(conn, now)?;
-
-    let mut outcome = AutoOutcome {
-        pruned: Some(counts),
-        vacuumed: false,
-    };
-    let free = footprint(conn)?.freelist_bytes;
     let vacuum_due = allow_vacuum
-        && free >= AUTO_VACUUM_MIN_FREE_BYTES
+        && footprint(conn)?.freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES
         && older_than(
             get_setting(conn, LAST_VACUUM_KEY)?,
             now,
@@ -329,11 +347,37 @@ pub fn run_auto_maintenance(
         let stamp = now.to_rfc3339_opts(SecondsFormat::Millis, true);
         set_setting(conn, LAST_VACUUM_KEY, &stamp, &stamp)?;
         outcome.vacuumed = true;
-    } else {
+    } else if prune_due {
         // Best effort and non-blocking; a busy reader just defers it.
-        let _ = checkpoint(conn, "PASSIVE");
+        let _ = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()));
     }
     Ok(outcome)
+}
+
+/// Allocate free pages until `freelist_bytes` is at least `min_free`.
+///
+/// Inserting only as much as the current freelist reuses those pages and does
+/// not grow it, so each round allocates more than the pages already free.
+#[cfg(test)]
+pub(crate) fn pad_freelist_at_least(conn: &Connection, min_free: u64) {
+    let _ = conn.pragma_update(None, "synchronous", "OFF");
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS reclaim_pad (v BLOB)")
+        .expect("reclaim pad table");
+    let mut spins = 0;
+    while footprint(conn).expect("footprint").freelist_bytes < min_free {
+        spins += 1;
+        assert!(spins <= 4, "freelist did not reach {min_free}");
+        let free = footprint(conn).expect("footprint").freelist_bytes;
+        let deficit = min_free - free;
+        let chunk = free.saturating_add(deficit).saturating_add(64 * 1024);
+        conn.execute(
+            "INSERT INTO reclaim_pad VALUES (zeroblob(?1))",
+            params![i64::try_from(chunk).expect("pad chunk fits i64")],
+        )
+        .expect("allocate pad pages");
+        conn.execute("DELETE FROM reclaim_pad", [])
+            .expect("free pad pages");
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +393,33 @@ mod tests {
         DateTime::parse_from_rfc3339("2026-11-28T12:00:00.000Z")
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn automatic_vacuum_leaves_cooldown_unchanged_while_wal_is_pinned() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("vacuum.db");
+        let writer = Connection::open(&path).unwrap();
+        migrate(&writer).unwrap();
+        writer.pragma_update(None, "journal_mode", "WAL").unwrap();
+        writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+        writer.busy_timeout(std::time::Duration::ZERO).unwrap();
+        stamp_prune(&writer, now()).unwrap();
+
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        get_setting(&reader, LAST_PRUNE_KEY).unwrap();
+        pad_freelist_at_least(&writer, AUTO_VACUUM_MIN_FREE_BYTES);
+        let error = run_auto_maintenance(&writer, now(), true).unwrap_err();
+        assert!(error.to_string().contains("WAL checkpoint is busy"));
+        assert!(get_setting(&writer, LAST_VACUUM_KEY).unwrap().is_none());
+
+        drop(reader);
+        let recovered = run_auto_maintenance(&writer, now(), true).unwrap();
+        assert!(recovered.pruned.is_none());
+        assert!(recovered.vacuumed);
+        assert_eq!(footprint(&writer).unwrap().freelist_bytes, 0);
+        assert!(get_setting(&writer, LAST_VACUUM_KEY).unwrap().is_some());
     }
 
     fn db() -> Connection {
@@ -418,6 +489,58 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap()
+    }
+
+    /// Jobs, status history, companies, watches, and careers reviews. Maintenance
+    /// may stamp its own settings, but it must not touch these rows.
+    fn user_rows(conn: &Connection) -> (i64, i64, i64, i64, i64) {
+        (
+            count(conn, "jobs"),
+            count(conn, "job_events"),
+            count(conn, "companies"),
+            count(conn, "company_watches"),
+            count(conn, "careers_page_reviews"),
+        )
+    }
+
+    fn seed_user_data(conn: &Connection, n: DateTime<Utc>) {
+        conn.execute(
+            "INSERT INTO job_events (id, job_id, type, note, occurred_at) VALUES ('ev','j1','status_changed','n',?1)",
+            params![ts(400, n)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO company_watches (id, company_id, provider, board_slug, created_at, updated_at)
+             VALUES ('w1','c1','greenhouse','acme',?1,?1)",
+            params![ts(10, n)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO careers_page_reviews (id, company_id, previous_hash, current_hash, summary, status, created_at)
+             VALUES ('rev1','c1',NULL,'h','summary','pending',?1)",
+            params![ts(20, n)],
+        )
+        .unwrap();
+        set_setting(conn, "unrelated", "keep", &ts(1, n)).unwrap();
+        add_snapshot(conn, "s-old", "c1", &ts(60, n));
+        add_snapshot(conn, "s-new", "c1", &ts(2, n));
+        add_snapshot(conn, "c2-only", "c2", &ts(90, n));
+        add_evidence(conn, "e-old", "j1", "active", "authoritative", &ts(50, n));
+        add_evidence(conn, "e-mid", "j1", "unknown", "authoritative", &ts(40, n));
+        add_evidence(conn, "e-new", "j1", "unknown", "authoritative", &ts(1, n));
+    }
+
+    fn assert_history_protections(conn: &Connection) {
+        let mut snaps = ids(conn, "SELECT id FROM careers_page_snapshots");
+        snaps.sort();
+        assert_eq!(snaps, vec!["c2-only".to_string(), "s-new".to_string()]);
+        let mut ev = ids(conn, "SELECT id FROM posting_check_evidence");
+        ev.sort();
+        assert_eq!(ev, vec!["e-new".to_string(), "e-old".to_string()]);
+        assert_eq!(
+            get_setting(conn, "unrelated").unwrap().as_deref(),
+            Some("keep")
+        );
     }
 
     #[test]
@@ -532,6 +655,136 @@ mod tests {
         left.sort();
         assert_eq!(left, vec!["running", "t0", "t1"]);
         assert_eq!(count(&conn, "run_postings"), 6);
+    }
+
+    #[test]
+    fn default_keep_runs_is_ten_on_both_automatic_paths() {
+        assert_eq!(DEFAULT_KEEP_RUNS, 10);
+        assert_eq!(crate::runs::store::DEFAULT_KEEP_RUNS, DEFAULT_KEEP_RUNS);
+        assert_eq!(DEFAULT_KEEP_DAYS, 30);
+
+        let n = now();
+        let newest_ten: Vec<String> = (0..10).map(|i| format!("t{i:02}")).collect();
+
+        // Daily pass: the shared default caps recent terminal runs at 10, still
+        // deletes terminal runs past 30 days, and leaves active runs and user
+        // data alone.
+        {
+            let conn = db();
+            seed_user_data(&conn, n);
+            for i in 0..15 {
+                add_run(&conn, &format!("t{i:02}"), "completed", &ts(i, n), None);
+            }
+            add_run(&conn, "ancient", "completed", &ts(40, n), None);
+            add_run(&conn, "live", "active", &ts(90, n), None);
+            let before = user_rows(&conn);
+
+            let outcome = run_auto_maintenance(&conn, n, false).unwrap();
+
+            assert_eq!(outcome.pruned.map(|c| c.runs), Some(6));
+            let mut left = ids(&conn, "SELECT id FROM runs");
+            left.sort();
+            let mut expected = newest_ten.clone();
+            expected.push("live".to_string());
+            expected.sort();
+            assert_eq!(left, expected);
+            assert_eq!(user_rows(&conn), before);
+            assert_history_protections(&conn);
+            assert!(get_setting(&conn, LAST_PRUNE_KEY).unwrap().is_some());
+        }
+
+        // Per-run prune uses the same constant. It is count-only, so the 30-day
+        // cutoff does not apply, but more than 10 terminal runs still shrink
+        // to the newest 10 and the active run stays.
+        {
+            let conn = db();
+            seed_user_data(&conn, n);
+            for i in 0..15 {
+                add_run(&conn, &format!("t{i:02}"), "completed", &ts(i, n), None);
+            }
+            add_run(&conn, "ancient", "completed", &ts(40, n), None);
+            add_run(&conn, "live", "active", &ts(90, n), None);
+            let before = user_rows(&conn);
+            let snapshots_before = count(&conn, "careers_page_snapshots");
+
+            crate::runs::store::prune_history(
+                &conn,
+                crate::runs::store::DEFAULT_KEEP_RUNS,
+                crate::runs::store::DEFAULT_KEEP_EVIDENCE_PER_JOB,
+                &n.to_rfc3339_opts(SecondsFormat::Millis, true),
+            )
+            .unwrap();
+
+            let mut left = ids(&conn, "SELECT id FROM runs");
+            left.sort();
+            let mut expected = newest_ten.clone();
+            expected.push("live".to_string());
+            expected.sort();
+            assert_eq!(left, expected);
+            assert_eq!(user_rows(&conn), before);
+            assert_eq!(count(&conn, "careers_page_snapshots"), snapshots_before);
+            assert_eq!(
+                get_setting(&conn, "unrelated").unwrap().as_deref(),
+                Some("keep")
+            );
+            assert!(get_setting(&conn, LAST_PRUNE_KEY).unwrap().is_none());
+        }
+
+        // An explicit cap still overrides the default of 10.
+        {
+            let conn = db();
+            for i in 0..15 {
+                add_run(&conn, &format!("t{i:02}"), "completed", &ts(i, n), None);
+            }
+            add_run(&conn, "live", "active", &ts(1, n), None);
+            let counts =
+                prune_history(&conn, &PrunePolicy::new(DEFAULT_KEEP_DAYS, 4, n), false).unwrap();
+            assert_eq!(counts.runs, 11);
+            let mut left = ids(&conn, "SELECT id FROM runs");
+            left.sort();
+            assert_eq!(
+                left,
+                vec![
+                    "live".to_string(),
+                    "t00".to_string(),
+                    "t01".to_string(),
+                    "t02".to_string(),
+                    "t03".to_string()
+                ]
+            );
+        }
+
+        // With the default cap, age still drops terminal runs older than 30 days
+        // except the newest one, and snapshot/evidence protections still hold.
+        {
+            let conn = db();
+            seed_user_data(&conn, n);
+            for i in 0..12 {
+                add_run(
+                    &conn,
+                    &format!("o{i:02}"),
+                    "completed",
+                    &ts(31 + i, n),
+                    None,
+                );
+            }
+            add_run(&conn, "live", "active", &ts(2, n), None);
+            let before = user_rows(&conn);
+
+            let counts = prune_history(
+                &conn,
+                &PrunePolicy::new(DEFAULT_KEEP_DAYS, DEFAULT_KEEP_RUNS, n),
+                false,
+            )
+            .unwrap();
+
+            assert_eq!(counts.runs, 11);
+            let mut left = ids(&conn, "SELECT id FROM runs");
+            left.sort();
+            assert_eq!(left, vec!["live".to_string(), "o00".to_string()]);
+            assert_eq!(user_rows(&conn), before);
+            assert_history_protections(&conn);
+        }
     }
 
     #[test]
@@ -686,5 +939,501 @@ mod tests {
         let after = footprint(&conn).unwrap();
         assert_eq!(after.freelist_bytes, 0);
         assert!(after.db_bytes + after.wal_bytes < before.db_bytes + before.wal_bytes);
+    }
+
+    fn iso(at: DateTime<Utc>) -> String {
+        at.to_rfc3339_opts(SecondsFormat::Millis, true)
+    }
+
+    fn file_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("t.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        migrate(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO companies (id, name, created_at, updated_at) VALUES ('c1','Acme','x','x'), ('c2','Beta','x','x')",
+            [],
+        )
+        .unwrap();
+        for id in ["j1", "j2"] {
+            conn.execute(
+                "INSERT INTO jobs (id, company_id, title, url, canonical_url, status, posting_state, source, created_at, updated_at)
+                 VALUES (?1,'c1','T',?1,?1,'wishlist','active','manual','x','x')",
+                params![id],
+            )
+            .unwrap();
+        }
+        (dir, conn)
+    }
+
+    /// Free as many pages as possible without reaching `ceiling`.
+    fn pad_freelist_below(conn: &Connection, ceiling: u64) {
+        let _ = conn.pragma_update(None, "synchronous", "OFF");
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS reclaim_pad (v BLOB)")
+            .unwrap();
+        let slack = 256 * 1024;
+        assert!(ceiling > slack);
+        conn.execute(
+            "INSERT INTO reclaim_pad VALUES (zeroblob(?1))",
+            params![i64::try_from(ceiling - slack).unwrap()],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM reclaim_pad", []).unwrap();
+        let free = footprint(conn).unwrap().freelist_bytes;
+        assert!(
+            free < ceiling,
+            "below-threshold pad crossed {ceiling}: freelist {free}"
+        );
+        assert!(
+            ceiling - free <= 1024 * 1024,
+            "below-threshold pad is not near the boundary: freelist {free}, ceiling {ceiling}"
+        );
+    }
+
+    fn add_triggered_run(conn: &Connection, id: &str, status: &str, trigger: &str, finished: &str) {
+        conn.execute(
+            "INSERT INTO runs (id, run_type, status, trigger, owner_pid, owns_runner_lock, started_at,
+                               finished_at, stages_json, last_seq, updated_at)
+             VALUES (?1,'jobs_cycle',?2,?3,1,0,?4,?4,'[]',0,?4)",
+            params![id, status, trigger, finished],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn closed_prune_gate_leaves_the_prune_stamp_when_vacuum_is_not_eligible() {
+        let conn = db();
+        let n = now();
+        stamp_prune(&conn, n).unwrap();
+
+        let outcome = run_auto_maintenance(&conn, n + Duration::hours(23), true).unwrap();
+
+        assert_eq!(outcome, AutoOutcome::default());
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+        assert!(get_setting(&conn, LAST_VACUUM_KEY).unwrap().is_none());
+    }
+
+    #[test]
+    fn auto_vacuum_threshold_is_sixteen_mib_and_stamps_only_after_success() {
+        let (_dir, conn) = file_db();
+        let n = now();
+        stamp_prune(&conn, n).unwrap();
+        pad_freelist_below(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        let below = footprint(&conn).unwrap().freelist_bytes;
+
+        let skipped = run_auto_maintenance(&conn, n, true).unwrap();
+
+        assert_eq!(skipped, AutoOutcome::default());
+        assert!(get_setting(&conn, LAST_VACUUM_KEY).unwrap().is_none());
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, below);
+
+        set_setting(&conn, LAST_VACUUM_KEY, "not a date", "x").unwrap();
+        pad_freelist_at_least(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        assert!(footprint(&conn).unwrap().freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES);
+
+        let outcome = run_auto_maintenance(&conn, n, true).unwrap();
+
+        assert_eq!(outcome.pruned, None);
+        assert!(outcome.vacuumed);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, 0);
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+    }
+
+    #[test]
+    fn auto_vacuum_cooldown_includes_the_seventh_day_boundary() {
+        let (_dir, conn) = file_db();
+        let n = now();
+        stamp_prune(&conn, n).unwrap();
+        pad_freelist_at_least(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        let too_soon = n - Duration::days(AUTO_VACUUM_INTERVAL_DAYS) + Duration::milliseconds(1);
+        set_setting(&conn, LAST_VACUUM_KEY, &iso(too_soon), &iso(too_soon)).unwrap();
+
+        let blocked = run_auto_maintenance(&conn, n, true).unwrap();
+
+        assert!(!blocked.vacuumed);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(too_soon).as_str())
+        );
+
+        let due = n - Duration::days(AUTO_VACUUM_INTERVAL_DAYS);
+        set_setting(&conn, LAST_VACUUM_KEY, &iso(due), &iso(due)).unwrap();
+        let first = run_auto_maintenance(&conn, n, true).unwrap();
+        assert!(first.vacuumed);
+        assert_eq!(first.pruned, None);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, 0);
+
+        pad_freelist_at_least(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        let still_cooling =
+            n + Duration::days(AUTO_VACUUM_INTERVAL_DAYS) - Duration::milliseconds(1);
+        let cooled = run_auto_maintenance(&conn, still_cooling, true).unwrap();
+        assert!(!cooled.vacuumed);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+
+        let retry_at = n + Duration::days(AUTO_VACUUM_INTERVAL_DAYS);
+        let second = run_auto_maintenance(&conn, retry_at, true).unwrap();
+        assert!(second.vacuumed);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(retry_at).as_str())
+        );
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, 0);
+    }
+
+    #[test]
+    fn failed_auto_vacuum_keeps_the_last_success_stamp_so_a_later_run_can_retry() {
+        let (dir, conn) = file_db();
+        let n = now();
+        stamp_prune(&conn, n).unwrap();
+        let previous = n - Duration::days(30);
+        set_setting(&conn, LAST_VACUUM_KEY, &iso(previous), &iso(previous)).unwrap();
+        pad_freelist_at_least(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        let before = footprint(&conn).unwrap();
+        assert!(before.freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES);
+
+        let failure = {
+            let ro = Connection::open_with_flags(
+                dir.path().join("t.db"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            run_auto_maintenance(&ro, n, true).unwrap_err()
+        };
+        assert!(!failure.to_string().is_empty());
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(previous).as_str())
+        );
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+        let after_failure = footprint(&conn).unwrap();
+        assert_eq!(after_failure.db_bytes, before.db_bytes);
+        assert!(after_failure.freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES);
+
+        let retried = run_auto_maintenance(&conn, n, true).unwrap();
+
+        assert_eq!(retried.pruned, None);
+        assert!(retried.vacuumed);
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(iso(n).as_str())
+        );
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, 0);
+    }
+
+    #[test]
+    fn desktop_pass_then_cli_inside_24_hours_vacuums_and_keeps_protected_rows() {
+        let (_dir, conn) = file_db();
+        let n = now();
+        seed_user_data(&conn, n);
+        let desktop_at = iso(n);
+        add_triggered_run(
+            &conn,
+            "desk",
+            "completed",
+            crate::runs::model::Trigger::Desktop.as_str(),
+            &desktop_at,
+        );
+        for i in 1..12 {
+            add_run(&conn, &format!("t{i:02}"), "completed", &ts(i, n), None);
+        }
+        add_run(&conn, "ancient", "completed", &ts(40, n), None);
+        add_run(&conn, "live", "active", &ts(90, n), None);
+        pad_freelist_at_least(&conn, AUTO_VACUUM_MIN_FREE_BYTES);
+        let before_users = user_rows(&conn);
+        let before_file = footprint(&conn).unwrap();
+
+        crate::runs::coordinator::run_auto_maintenance_best_effort(&conn, "desk", &desktop_at);
+
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap().as_deref(),
+            Some(desktop_at.as_str())
+        );
+        assert!(get_setting(&conn, LAST_VACUUM_KEY).unwrap().is_none());
+        let after_desktop = footprint(&conn).unwrap();
+        assert!(after_desktop.freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES);
+        assert_eq!(user_rows(&conn), before_users);
+        assert_history_protections(&conn);
+        assert_eq!(
+            ids(&conn, "SELECT id FROM runs WHERE status = 'active'"),
+            vec!["live".to_string()]
+        );
+        let runs_after_desktop = count(&conn, "runs");
+        assert!(
+            runs_after_desktop < 14,
+            "desktop pass should have pruned history"
+        );
+
+        let cli_at = iso(n + Duration::hours(1));
+        add_triggered_run(
+            &conn,
+            "cli-run",
+            "completed",
+            crate::runs::model::Trigger::Cli.as_str(),
+            &cli_at,
+        );
+        crate::runs::coordinator::run_auto_maintenance_best_effort(&conn, "cli-run", &cli_at);
+
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap().as_deref(),
+            Some(desktop_at.as_str()),
+            "a CLI pass inside 24 hours must not prune again"
+        );
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap().as_deref(),
+            Some(cli_at.as_str())
+        );
+        assert_eq!(count(&conn, "runs"), runs_after_desktop + 1);
+        assert_eq!(user_rows(&conn), before_users);
+        assert_history_protections(&conn);
+        assert_eq!(
+            ids(&conn, "SELECT id FROM runs WHERE status = 'active'"),
+            vec!["live".to_string()]
+        );
+        let after_cli = footprint(&conn).unwrap();
+        assert_eq!(after_cli.freelist_bytes, 0);
+        assert!(after_cli.db_bytes < before_file.db_bytes);
+        assert!(after_cli.db_bytes < after_desktop.db_bytes);
+    }
+
+    #[test]
+    fn manual_prune_then_unconditional_vacuum_keeps_the_same_protected_rows() {
+        let conn = db();
+        let n = now();
+        seed_user_data(&conn, n);
+        for i in 0..12 {
+            add_run(&conn, &format!("t{i:02}"), "completed", &ts(i, n), None);
+        }
+        add_run(&conn, "ancient", "completed", &ts(40, n), None);
+        add_run(&conn, "live", "active", &ts(90, n), None);
+        let before_users = user_rows(&conn);
+
+        let counts = prune_history(
+            &conn,
+            &PrunePolicy::new(DEFAULT_KEEP_DAYS, DEFAULT_KEEP_RUNS, n),
+            false,
+        )
+        .unwrap();
+        vacuum(&conn).unwrap();
+
+        assert_eq!(counts.runs, 3);
+        assert_eq!(user_rows(&conn), before_users);
+        assert_history_protections(&conn);
+        assert_eq!(
+            ids(&conn, "SELECT id FROM runs WHERE status = 'active'"),
+            vec!["live".to_string()]
+        );
+        let mut left = ids(&conn, "SELECT id FROM runs");
+        left.sort();
+        let mut expected: Vec<String> = (0..10).map(|i| format!("t{i:02}")).collect();
+        expected.push("live".to_string());
+        expected.sort();
+        assert_eq!(left, expected);
+        assert_eq!(footprint(&conn).unwrap().freelist_bytes, 0);
+    }
+
+    #[test]
+    #[ignore = "local snapshot measurement; set JT_RETENTION_SNAPSHOT to a backup copy, never the live Application Support database"]
+    fn live_snapshot_dry_run_manual_prune_and_auto_vacuum() {
+        let snap = std::env::var("JT_RETENTION_SNAPSHOT")
+            .unwrap_or_else(|_| panic!("set JT_RETENTION_SNAPSHOT to a consistent backup copy"));
+        let snap = std::path::PathBuf::from(snap);
+        let canonical = std::fs::canonicalize(&snap).unwrap();
+        let live = std::path::PathBuf::from(std::env::var("HOME").unwrap())
+            .join("Library/Application Support/com.jobtracker.local");
+        assert!(
+            !canonical.starts_with(&live),
+            "refusing to open the live database at {}",
+            canonical.display()
+        );
+
+        let manual_dir = tempfile::tempdir().unwrap();
+        let paths = crate::db::paths::DataPaths::from_data_dir(manual_dir.path().to_path_buf());
+        paths.ensure_dirs().unwrap();
+        std::fs::copy(&canonical, &paths.db_path).unwrap();
+        let conn = Connection::open(&paths.db_path).unwrap();
+        let protected_before = protected_counts(&conn);
+        let before = footprint(&conn).unwrap();
+        let prune_stamp_before = get_setting(&conn, LAST_PRUNE_KEY).unwrap();
+        let vacuum_stamp_before = get_setting(&conn, LAST_VACUUM_KEY).unwrap();
+        let dry = crate::cli::maintenance::run_prune(
+            &conn,
+            &paths,
+            &crate::cli::args::PruneArgs {
+                keep_days: DEFAULT_KEEP_DAYS,
+                keep_runs: u32::try_from(DEFAULT_KEEP_RUNS).unwrap(),
+                dry_run: true,
+                no_vacuum: false,
+                no_backup: true,
+            },
+        )
+        .unwrap();
+        assert!(dry.dry_run && !dry.vacuumed && dry.after.is_none());
+        assert_eq!(protected_counts(&conn), protected_before);
+        assert_eq!(
+            get_setting(&conn, LAST_PRUNE_KEY).unwrap(),
+            prune_stamp_before
+        );
+        assert_eq!(
+            get_setting(&conn, LAST_VACUUM_KEY).unwrap(),
+            vacuum_stamp_before
+        );
+        let after_dry = footprint(&conn).unwrap();
+
+        let manual = crate::cli::maintenance::run_prune(
+            &conn,
+            &paths,
+            &crate::cli::args::PruneArgs {
+                keep_days: DEFAULT_KEEP_DAYS,
+                keep_runs: u32::try_from(DEFAULT_KEEP_RUNS).unwrap(),
+                dry_run: false,
+                no_vacuum: false,
+                no_backup: false,
+            },
+        )
+        .unwrap();
+        assert!(!manual.dry_run && manual.vacuumed);
+        assert_eq!(manual.deleted, dry.deleted);
+        assert_eq!(protected_counts(&conn), protected_before);
+        let manual_after = footprint(&conn).unwrap();
+        eprintln!(
+            "manual dry-run deleted runs={} run_postings={} snapshots={} evidence={} total={}",
+            dry.deleted.runs,
+            dry.deleted.run_postings,
+            dry.deleted.careers_page_snapshots,
+            dry.deleted.posting_check_evidence,
+            dry.total_rows_deleted
+        );
+        eprintln!(
+            "manual footprint before db={} wal={} free={} after_dry db={} wal={} free={} after db={} wal={} free={} main_reclaimed={} prune_stamp_before={prune_stamp_before:?} vacuum_stamp_before={vacuum_stamp_before:?}",
+            before.db_bytes,
+            before.wal_bytes,
+            before.freelist_bytes,
+            after_dry.db_bytes,
+            after_dry.wal_bytes,
+            after_dry.freelist_bytes,
+            manual_after.db_bytes,
+            manual_after.wal_bytes,
+            manual_after.freelist_bytes,
+            before.db_bytes as i64 - manual_after.db_bytes as i64
+        );
+
+        let auto_dir = tempfile::tempdir().unwrap();
+        let auto_path = auto_dir.path().join("auto.db");
+        std::fs::copy(&canonical, &auto_path).unwrap();
+        let auto = Connection::open(&auto_path).unwrap();
+        let auto_protected = protected_counts(&auto);
+        let auto_before = footprint(&auto).unwrap();
+        let mut base = DateTime::parse_from_rfc3339("2026-01-01T00:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        for key in [LAST_PRUNE_KEY, LAST_VACUUM_KEY] {
+            if let Some(value) = get_setting(&auto, key).unwrap() {
+                if let Ok(parsed) = DateTime::parse_from_rfc3339(value.trim()) {
+                    let parsed = parsed.with_timezone(&Utc);
+                    if parsed > base {
+                        base = parsed;
+                    }
+                }
+            }
+        }
+        let desktop_at = base + Duration::days(8);
+        let cli_at = desktop_at + Duration::hours(1);
+        let vacuum_before = get_setting(&auto, LAST_VACUUM_KEY).unwrap();
+        add_triggered_run(
+            &auto,
+            "retention-probe-desktop",
+            "completed",
+            crate::runs::model::Trigger::Desktop.as_str(),
+            &iso(desktop_at),
+        );
+        crate::runs::coordinator::run_auto_maintenance_best_effort(
+            &auto,
+            "retention-probe-desktop",
+            &iso(desktop_at),
+        );
+        let after_desktop = footprint(&auto).unwrap();
+        assert_eq!(get_setting(&auto, LAST_VACUUM_KEY).unwrap(), vacuum_before);
+        assert!(get_setting(&auto, LAST_PRUNE_KEY).unwrap().is_some());
+        assert_eq!(protected_counts(&auto), auto_protected);
+
+        add_triggered_run(
+            &auto,
+            "retention-probe-cli",
+            "completed",
+            crate::runs::model::Trigger::Cli.as_str(),
+            &iso(cli_at),
+        );
+        crate::runs::coordinator::run_auto_maintenance_best_effort(
+            &auto,
+            "retention-probe-cli",
+            &iso(cli_at),
+        );
+        let after_cli = footprint(&auto).unwrap();
+        assert_eq!(protected_counts(&auto), auto_protected);
+        if after_desktop.freelist_bytes >= AUTO_VACUUM_MIN_FREE_BYTES {
+            assert_eq!(
+                get_setting(&auto, LAST_VACUUM_KEY).unwrap().as_deref(),
+                Some(iso(cli_at).as_str())
+            );
+            assert!(after_cli.freelist_bytes < AUTO_VACUUM_MIN_FREE_BYTES);
+        } else {
+            assert_eq!(get_setting(&auto, LAST_VACUUM_KEY).unwrap(), vacuum_before);
+        }
+        eprintln!(
+            "auto before db={} wal={} free={} after_desktop db={} wal={} free={} after_cli db={} wal={} free={} main_reclaimed={}",
+            auto_before.db_bytes,
+            auto_before.wal_bytes,
+            auto_before.freelist_bytes,
+            after_desktop.db_bytes,
+            after_desktop.wal_bytes,
+            after_desktop.freelist_bytes,
+            after_cli.db_bytes,
+            after_cli.wal_bytes,
+            after_cli.freelist_bytes,
+            auto_before.db_bytes as i64 - after_cli.db_bytes as i64
+        );
+        eprintln!(
+            "auto retained jobs={} events={} companies={} watches={} reviews={} runs={} run_postings={} snapshots={} evidence={}",
+            auto_protected.0,
+            auto_protected.1,
+            auto_protected.2,
+            auto_protected.3,
+            auto_protected.4,
+            count(&auto, "runs"),
+            count(&auto, "run_postings"),
+            count(&auto, "careers_page_snapshots"),
+            count(&auto, "posting_check_evidence")
+        );
+    }
+
+    fn protected_counts(conn: &Connection) -> (i64, i64, i64, i64, i64) {
+        (
+            count(conn, "jobs"),
+            count(conn, "job_events"),
+            count(conn, "companies"),
+            count(conn, "company_watches"),
+            count(conn, "careers_page_reviews"),
+        )
     }
 }

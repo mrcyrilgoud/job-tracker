@@ -100,7 +100,8 @@ fn migrations_resume_without_marking_failure_current_and_reject_newer_versions()
     resumed
         .prepare("SELECT application_ease FROM jobs")
         .unwrap();
-    conn.pragma_update(None, "user_version", 2).unwrap();
+    conn.pragma_update(None, "user_version", crate::db::SCHEMA_VERSION + 1)
+        .unwrap();
     assert!(open_cli_read_connection(&paths, true, true)
         .unwrap_err()
         .to_string()

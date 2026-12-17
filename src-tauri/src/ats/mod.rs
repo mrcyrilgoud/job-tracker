@@ -59,6 +59,20 @@ pub async fn list_jobs(provider: &str, board_slug: &str) -> AppResult<Vec<AtsJob
     parse_ats_jobs_from_json(provider, &result.body_text)
 }
 
+// Older parsers persisted empty IDs and stringified invalid JSON values.
+pub(crate) fn usable_external_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    if id.is_empty()
+        || matches!(id, "null" | "true" | "false")
+        || id.starts_with(['{', '['])
+        || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        None
+    } else {
+        Some(id)
+    }
+}
+
 pub fn parse_ats_jobs_from_json(provider: &str, body_text: &str) -> AppResult<Vec<AtsJob>> {
     match provider {
         "greenhouse" => {
@@ -76,7 +90,7 @@ pub fn parse_ats_jobs_from_json(provider: &str, body_text: &str) -> AppResult<Ve
                         .map(|v| match v {
                             serde_json::Value::Number(n) => n.to_string(),
                             serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
+                            _ => String::new(),
                         })
                         .unwrap_or_default(),
                     title: job

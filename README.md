@@ -237,12 +237,17 @@ jt apply --file - --continue-on-error --no-backup --json
 
 # History retention: delete old runs / run_postings, careers snapshots and check
 # evidence (never jobs, events, companies or watches), then checkpoint + VACUUM.
-# Defaults: --keep-days 30 --keep-runs 50. --dry-run writes nothing. The sync
-# cycle also does this automatically at most once every 24 hours (VACUUM at most
-# weekly, and only when >= 16 MiB is reclaimable).
+# Defaults: --keep-days 30 --keep-runs 10. --dry-run writes nothing. History
+# prune still runs automatically at most once every 24 hours. LaunchAgent and
+# CLI runs evaluate VACUUM on their own even when that prune is skipped (at most
+# weekly, and only when >= 16 MiB is reclaimable). The desktop app does not
+# auto-VACUUM.
 jt maintenance prune --dry-run --json
 jt maintenance prune --json
 jt maintenance prune --keep-days 14 --keep-runs 24 --no-backup --json
+
+# Read-only preview of old untriaged and dismissed watch discoveries.
+jt watches prune --dry-run --json
 
 # Permanently delete (closed status keeps the job; jt apply cannot delete; pass --yes for agents)
 jt delete <job_id> --yes --json

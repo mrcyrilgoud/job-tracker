@@ -2,17 +2,19 @@ use std::collections::HashMap;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::ats::{list_jobs, AtsJob};
+use crate::ats::{list_jobs, usable_external_id, AtsJob};
 use crate::companies::get_watch;
 use crate::error::{map_sqlite, AppError, AppResult};
 use crate::filtering::engine::{matches, JobView};
 use crate::filtering::model::FilterCriteria;
 use crate::filtering::resolver::{load_alias_table, resolve_effective_criteria};
+use crate::jobs::service::watch_prune_blocks_posting;
 use crate::util::{create_id, normalize_canonical_url, now_iso};
 
 #[derive(Debug)]
 struct ExistingWatchJob {
-    source_external_id: String,
+    source_external_id: Option<String>,
+    canonical_url: String,
     id: String,
     posting_state: String,
     missing_from_sync_count: i64,
@@ -83,33 +85,42 @@ fn apply_watch_sync_inner(
         }
     };
 
-    let remote_ids: std::collections::HashSet<_> =
-        remote_jobs.iter().map(|j| j.external_id.clone()).collect();
+    let remote_ids: std::collections::HashSet<_> = remote_jobs
+        .iter()
+        .filter_map(|job| usable_external_id(&job.external_id))
+        .collect();
 
     let mut stmt = conn
         .prepare(
-            "SELECT source_external_id, id, posting_state, missing_from_sync_count
-             FROM jobs
-             WHERE company_id = ?1 AND source = ?2 AND source_external_id IS NOT NULL",
+            "SELECT source_external_id, canonical_url, id, posting_state, missing_from_sync_count
+             FROM jobs WHERE company_id = ?1 AND source = ?2",
         )
         .map_err(map_sqlite)?;
     let rows = stmt
         .query_map(params![watch.company_id, watch.provider], |row| {
+            let external_id: Option<String> = row.get(0)?;
             Ok(ExistingWatchJob {
-                source_external_id: row.get(0)?,
-                id: row.get(1)?,
-                posting_state: row.get(2)?,
-                missing_from_sync_count: row.get(3)?,
+                source_external_id: external_id
+                    .as_deref()
+                    .and_then(usable_external_id)
+                    .map(str::to_owned),
+                canonical_url: row.get(1)?,
+                id: row.get(2)?,
+                posting_state: row.get(3)?,
+                missing_from_sync_count: row.get(4)?,
             })
         })
         .map_err(map_sqlite)?;
     let existing = rows.collect::<Result<Vec<_>, _>>().map_err(map_sqlite)?;
-    let mut existing_by_external_id = HashMap::new();
-    for (index, local) in existing.iter().enumerate() {
-        existing_by_external_id
-            .entry(local.source_external_id.as_str())
-            .or_insert(index);
-    }
+    let existing_by_external_id: HashMap<_, _> = existing
+        .iter()
+        .filter_map(|job| Some((job.source_external_id.as_deref()?, job)))
+        .collect();
+    let existing_by_url: HashMap<_, _> = existing
+        .iter()
+        .map(|job| (job.canonical_url.as_str(), job))
+        .collect();
+    let mut seen_local_ids = std::collections::HashSet::new();
 
     // Resolve the effective filter criteria and alias table ONCE for this
     // watch, so ingest-time annotation uses the same matching authority as
@@ -125,9 +136,9 @@ fn apply_watch_sync_inner(
     for remote in remote_jobs {
         let canonical_url = normalize_canonical_url(&remote.url).map_err(AppError::from)?;
 
-        // Compute the inclusion hint for this remote role. This is a
-        // non-destructive annotation only: every role is still stored
-        // regardless of the result, and no job is ever deleted (Req 9.3, 9.4).
+        let external_id = usable_external_id(&remote.external_id);
+        // Filtering supplies an inclusion hint. Tombstones independently
+        // suppress inserts of previously pruned postings.
         let included = matches(
             &criteria,
             &aliases,
@@ -138,11 +149,23 @@ fn apply_watch_sync_inner(
         )
         .included;
         let included_int = i64::from(included);
-        let by_external = existing_by_external_id
-            .get(remote.external_id.as_str())
-            .map(|index| &existing[*index]);
+        let local_job = external_id
+            .and_then(|id| existing_by_external_id.get(id))
+            .or_else(|| {
+                existing_by_url
+                    .get(canonical_url.as_str())
+                    .filter(|job| external_id.is_none() || job.source_external_id.is_none())
+            });
 
-        if let Some(local) = by_external {
+        if let Some(local) = local_job {
+            seen_local_ids.insert(local.id.as_str());
+            if let (None, Some(external_id)) = (&local.source_external_id, external_id) {
+                conn.execute(
+                    "UPDATE jobs SET source_external_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![external_id, synced_at, local.id],
+                )
+                .map_err(map_sqlite)?;
+            }
             if local.posting_state == "inactive" {
                 reactivated += 1;
                 conn.execute(
@@ -236,7 +259,7 @@ fn apply_watch_sync_inner(
                     "UPDATE jobs SET updated_at = CASE WHEN source IS NOT ?1 OR source_external_id IS NOT ?2 OR company_id IS NOT ?3 OR title IS NOT ?4 OR location IS NOT COALESCE(?5, location) OR is_new_from_watch IS NOT 0 OR watch_disposition IS NOT 'saved' OR watch_filtered IS NOT ?6 THEN ?7 ELSE updated_at END, source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0, watch_filtered=?6 WHERE id=?8",
                     params![
                         watch.provider,
-                        remote.external_id,
+                        external_id,
                         watch.company_id,
                         remote.title,
                         remote.location,
@@ -251,7 +274,7 @@ fn apply_watch_sync_inner(
                     "UPDATE jobs SET updated_at = CASE WHEN source IS NOT ?1 OR source_external_id IS NOT ?2 OR company_id IS NOT ?3 OR title IS NOT ?4 OR location IS NOT COALESCE(?5, location) OR is_new_from_watch IS NOT 0 OR watch_disposition IS NOT 'saved' THEN ?6 ELSE updated_at END, source=?1, source_external_id=?2, company_id=?3, title=?4, location=COALESCE(?5, location), is_new_from_watch=0, watch_disposition='saved', missing_from_sync_count=0 WHERE id=?7",
                     params![
                         watch.provider,
-                        remote.external_id,
+                        external_id,
                         watch.company_id,
                         remote.title,
                         remote.location,
@@ -264,23 +287,31 @@ fn apply_watch_sync_inner(
             continue;
         }
 
+        if watch_prune_blocks_posting(conn, &canonical_url, Some(&watch.provider), external_id)? {
+            continue;
+        }
+
         let job_id = create_id();
         // A brand-new row has no previously recorded hint to preserve, so it
         // records the actual evaluation result (including false) (Req 9.1, 9.2).
+        // `watch_prune_edit_tracked = 1` marks this insert as schema-v2
+        // tracked. Later updates of an existing row must not set the column:
+        // historical discoveries stay legacy (0) even when the board refreshes
+        // title, URL, or location.
         conn.execute(
             r#"INSERT INTO jobs (
                 id, company_id, title, url, canonical_url, source_external_id, status, applied_at,
                 posting_state, last_checked_at, last_check_result, source, notes, description, location,
                 is_new_from_watch, watch_disposition, missing_from_sync_count, watch_filtered,
-                company_stability, created_at, updated_at
-            ) VALUES (?1,?2,?3,?4,?5,?6,'wishlist',NULL,'active',NULL,NULL,?7,NULL,NULL,?8,1,'new',0,?9,?10,?11,?11)"#,
+                company_stability, watch_prune_edit_tracked, created_at, updated_at
+            ) VALUES (?1,?2,?3,?4,?5,?6,'wishlist',NULL,'active',NULL,NULL,?7,NULL,NULL,?8,1,'new',0,?9,?10,1,?11,?11)"#,
             params![
                 job_id,
                 watch.company_id,
                 remote.title,
                 remote.url,
                 canonical_url,
-                remote.external_id,
+                external_id,
                 watch.provider,
                 remote.location,
                 included_int,
@@ -304,7 +335,12 @@ fn apply_watch_sync_inner(
 
     let mut deactivated = 0usize;
     for local in &existing {
-        if remote_ids.contains(&local.source_external_id) {
+        if seen_local_ids.contains(local.id.as_str())
+            || local
+                .source_external_id
+                .as_deref()
+                .is_some_and(|id| remote_ids.contains(id))
+        {
             continue;
         }
         let next_missing = local.missing_from_sync_count + 1;
@@ -354,12 +390,15 @@ fn apply_watch_sync_inner(
 
 #[cfg(test)]
 mod tests {
-    use rusqlite::{params, Connection};
+    use rusqlite::{params, Connection, OptionalExtension};
 
     use super::*;
     use crate::companies::{create_company, insert_watch};
     use crate::db::migrate::migrate;
-    use crate::jobs::service::{create_job_from_url, get_job_detail, update_job, UpdateJobInput};
+    use crate::filtering::resolver::set_global_criteria;
+    use crate::jobs::service::{
+        create_job_from_url, delete_job, get_job_detail, update_job, UpdateJobInput,
+    };
 
     fn test_connection() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
@@ -692,6 +731,509 @@ mod tests {
         apply_watch_sync(&connection, &watch.id, Ok(vec![other])).unwrap();
         assert_ne!(updated_at_for(&connection, "role-1"), SENTINEL_UPDATED_AT);
         assert_eq!(updated_at_for(&connection, "role-2"), SENTINEL_UPDATED_AT);
+    }
+
+    #[test]
+    fn missing_posting_ids_match_only_their_canonical_urls() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = Connection::open(temp.path().join("ats.db")).unwrap();
+        migrate(&conn).unwrap();
+        let company = create_company(&conn, "Acme", None).unwrap();
+        let watch = insert_watch(&conn, &company.id, "greenhouse", "acme").unwrap();
+        let board = crate::ats::parse_ats_jobs_from_json(
+            "greenhouse",
+            r#"{"jobs":[
+                {"title":"Same posting","id":null,"absolute_url":"https://example.test/pruned"},
+                {"title":"New role","absolute_url":"https://example.test/new"},
+                {"title":"Another role","id":"","absolute_url":"https://example.test/another"}
+            ]}"#,
+        )
+        .unwrap();
+        assert!(board.iter().all(|job| job.external_id.is_empty()));
+        for id in ["", "null"] {
+            conn.execute(
+                "INSERT OR REPLACE INTO watch_prune_tombstones
+                   (canonical_url, source, source_external_id, disposition, pruned_at)
+                 VALUES ('https://example.test/pruned', 'greenhouse', ?1, 'new', '2020-01-01')",
+                [id],
+            )
+            .unwrap();
+            apply_watch_sync(&conn, &watch.id, Ok(board.clone())).unwrap();
+        }
+        let jobs: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT url, watch_disposition, source_external_id FROM jobs ORDER BY url")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            jobs,
+            vec![
+                ("https://example.test/another".into(), "new".into(), None),
+                ("https://example.test/new".into(), "new".into(), None),
+            ]
+        );
+    }
+
+    fn tracked_flag(connection: &Connection, external_id: &str) -> i64 {
+        connection
+            .query_row(
+                "SELECT watch_prune_edit_tracked FROM jobs WHERE source_external_id = ?1",
+                params![external_id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn edit_event_count(connection: &Connection) -> i64 {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE type = 'watch_discovery_edited'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn new_discovery_is_edit_tracked_and_later_sync_leaves_legacy_rows_untracked() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Tracked Co", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "tracked-co").unwrap();
+        let original = AtsJob {
+            external_id: "role-legacy".into(),
+            title: "Platform Engineer".into(),
+            url: "https://boards.greenhouse.io/tracked-co/jobs/legacy".into(),
+            location: Some("Remote".into()),
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![original.clone()])).unwrap();
+        assert_eq!(tracked_flag(&connection, "role-legacy"), 1);
+        assert_eq!(edit_event_count(&connection), 0);
+
+        // Historical rows stay legacy. A later board refresh must not promote them.
+        connection
+            .execute(
+                "UPDATE jobs SET watch_prune_edit_tracked = 0 WHERE source_external_id = 'role-legacy'",
+                [],
+            )
+            .unwrap();
+        let refreshed = AtsJob {
+            title: "Senior Platform Engineer".into(),
+            location: Some("New York, NY".into()),
+            ..original
+        };
+        let added = AtsJob {
+            external_id: "role-new".into(),
+            title: "Backend Engineer".into(),
+            url: "https://boards.greenhouse.io/tracked-co/jobs/new".into(),
+            location: None,
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![refreshed, added])).unwrap();
+
+        let legacy_title: String = connection
+            .query_row(
+                "SELECT title FROM jobs WHERE source_external_id = 'role-legacy'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_title, "Senior Platform Engineer");
+        assert_eq!(tracked_flag(&connection, "role-legacy"), 0);
+        assert_eq!(tracked_flag(&connection, "role-new"), 1);
+        assert_eq!(
+            edit_event_count(&connection),
+            0,
+            "board refreshes are not user edits"
+        );
+        let state_events: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM job_events WHERE type = 'posting_state_changed'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state_events, 0);
+    }
+
+    #[test]
+    fn deactivation_sync_does_not_record_a_discovery_edit() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Gone Co", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "gone-tracked").unwrap();
+        let role = AtsJob {
+            external_id: "role-1".into(),
+            title: "Platform Engineer".into(),
+            url: "https://boards.greenhouse.io/gone-tracked/jobs/1".into(),
+            location: None,
+        };
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role])).unwrap();
+        apply_watch_sync(&connection, &watch.id, Ok(vec![])).unwrap();
+        apply_watch_sync(&connection, &watch.id, Ok(vec![])).unwrap();
+        assert_eq!(edit_event_count(&connection), 0);
+        assert_eq!(tracked_flag(&connection, "role-1"), 1);
+    }
+
+    fn board_role(external_id: &str, title: &str, slug: &str) -> AtsJob {
+        AtsJob {
+            external_id: external_id.into(),
+            title: title.into(),
+            url: format!("https://boards.greenhouse.io/{slug}/jobs/{external_id}"),
+            location: None,
+        }
+    }
+
+    /// Same upsert `jt watches prune` uses, so these tests suppress the way a
+    /// confirmed prune does without the CLI confirmation path.
+    fn upsert_tombstone(
+        conn: &Connection,
+        canonical_url: &str,
+        source: Option<&str>,
+        source_external_id: Option<&str>,
+        company_id: &str,
+        disposition: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO watch_prune_tombstones (
+                canonical_url, source, source_external_id, company_id, disposition, pruned_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(canonical_url) DO UPDATE SET
+                source = excluded.source,
+                source_external_id = excluded.source_external_id,
+                company_id = excluded.company_id,
+                disposition = excluded.disposition,
+                pruned_at = excluded.pruned_at",
+            params![
+                canonical_url,
+                source,
+                source_external_id,
+                company_id,
+                disposition,
+                "2026-12-01T00:00:00.000Z",
+            ],
+        )
+        .unwrap();
+    }
+
+    fn tombstone_count(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM watch_prune_tombstones", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn job_state(conn: &Connection, external_id: &str) -> Option<(String, String, i64)> {
+        conn.query_row(
+            "SELECT title, posting_state, missing_from_sync_count
+             FROM jobs WHERE source_external_id = ?1",
+            params![external_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .unwrap()
+    }
+
+    #[test]
+    fn pruned_role_is_not_rediscovered_and_does_not_mark_a_sibling_missing() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let keep = board_role("keep-role", "Keep Engineer", "acme");
+        let pruned = board_role("prune-role", "Prune Engineer", "acme");
+        apply_watch_sync(
+            &connection,
+            &watch.id,
+            Ok(vec![keep.clone(), pruned.clone()]),
+        )
+        .unwrap();
+
+        let (job_id, canonical, source, external_id, disposition): (
+            String,
+            String,
+            String,
+            String,
+            String,
+        ) = connection
+            .query_row(
+                "SELECT id, canonical_url, source, source_external_id, watch_disposition
+                 FROM jobs WHERE source_external_id = 'prune-role'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some(&source),
+            Some(&external_id),
+            &company.id,
+            &disposition,
+        );
+        delete_job(&connection, &job_id).unwrap();
+
+        connection
+            .execute(
+                "UPDATE jobs SET missing_from_sync_count = 1 WHERE source_external_id = 'keep-role'",
+                [],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (
+                    id, company_id, title, url, canonical_url, source_external_id, status,
+                    posting_state, source, is_new_from_watch, watch_disposition,
+                    missing_from_sync_count, created_at, updated_at
+                 ) VALUES (
+                    'absent-role', ?1, 'Absent Engineer',
+                    'https://boards.greenhouse.io/acme/jobs/absent-role',
+                    'https://boards.greenhouse.io/acme/jobs/absent-role',
+                    'absent-role', 'wishlist', 'active', 'greenhouse', 1, 'new',
+                    0, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                 )",
+                params![company.id],
+            )
+            .unwrap();
+
+        let keep_again = AtsJob {
+            title: "Keep Engineer II".into(),
+            ..keep
+        };
+        let result =
+            apply_watch_sync(&connection, &watch.id, Ok(vec![keep_again, pruned.clone()])).unwrap();
+        assert_eq!(result["created"], 0);
+        assert!(job_state(&connection, "prune-role").is_none());
+        assert_eq!(tombstone_count(&connection), 1);
+
+        // `keep-role` is on the board, so its miss counter resets. Dropping the
+        // skipped prune id from the seen set would not do this; treating the
+        // board as empty would push the counter to 2 and mark the job inactive.
+        let kept = job_state(&connection, "keep-role").unwrap();
+        assert_eq!(kept.0, "Keep Engineer II");
+        assert_eq!(kept.1, "active");
+        assert_eq!(kept.2, 0);
+
+        // The missing pass still runs for a role that really left the board.
+        let absent = job_state(&connection, "absent-role").unwrap();
+        assert_eq!(absent.1, "active");
+        assert_eq!(absent.2, 1);
+
+        apply_watch_sync(&connection, &watch.id, Ok(vec![pruned])).unwrap();
+        assert!(job_state(&connection, "prune-role").is_none());
+        assert_eq!(tombstone_count(&connection), 1);
+    }
+
+    #[test]
+    fn tombstone_suppresses_a_changed_provider_url_with_the_same_posting_id() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let original = board_role("5202369008", "Platform Engineer", "acme");
+        let sibling = board_role("keep-role", "Keep Engineer", "acme");
+        apply_watch_sync(
+            &connection,
+            &watch.id,
+            Ok(vec![original.clone(), sibling.clone()]),
+        )
+        .unwrap();
+        let (job_id, canonical): (String, String) = connection
+            .query_row(
+                "SELECT id, canonical_url FROM jobs WHERE source_external_id = '5202369008'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some("greenhouse"),
+            Some("5202369008"),
+            &company.id,
+            "new",
+        );
+        delete_job(&connection, &job_id).unwrap();
+        // A null external id cannot take the provider/ID branch, so this row
+        // must not suppress an unrelated role.
+        upsert_tombstone(
+            &connection,
+            "https://example.com/unrelated-null-id",
+            Some("greenhouse"),
+            None,
+            &company.id,
+            "dismissed",
+        );
+
+        let moved = AtsJob {
+            title: "Platform Engineer (moved)".into(),
+            url: "https://job-boards.greenhouse.io/acme/jobs/5202369008".into(),
+            ..original
+        };
+        let fresh = board_role("brand-new", "New Engineer", "acme");
+        let result =
+            apply_watch_sync(&connection, &watch.id, Ok(vec![moved, sibling, fresh])).unwrap();
+        assert_eq!(result["created"], 1);
+        assert!(job_state(&connection, "5202369008").is_none());
+        assert_eq!(
+            job_state(&connection, "brand-new").unwrap().0,
+            "New Engineer"
+        );
+        let kept = job_state(&connection, "keep-role").unwrap();
+        assert_eq!(kept.1, "active");
+        assert_eq!(kept.2, 0);
+        assert_eq!(tombstone_count(&connection), 2);
+    }
+
+    #[test]
+    fn existing_external_id_match_updates_even_when_a_tombstone_matches() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let role = board_role("role-1", "Old Title", "acme");
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        let canonical = normalize_canonical_url(&role.url).unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some("greenhouse"),
+            Some("role-1"),
+            &company.id,
+            "new",
+        );
+        connection
+            .execute(
+                "UPDATE jobs SET missing_from_sync_count = 1 WHERE source_external_id = 'role-1'",
+                [],
+            )
+            .unwrap();
+
+        let refreshed = AtsJob {
+            title: "New Title".into(),
+            url: "https://job-boards.greenhouse.io/acme/jobs/role-1".into(),
+            ..role
+        };
+        let result = apply_watch_sync(&connection, &watch.id, Ok(vec![refreshed])).unwrap();
+        assert_eq!(result["created"], 0);
+        let job = job_state(&connection, "role-1").unwrap();
+        assert_eq!(job.0, "New Title");
+        assert_eq!(job.1, "active");
+        assert_eq!(job.2, 0);
+        let url: String = connection
+            .query_row(
+                "SELECT url FROM jobs WHERE source_external_id = 'role-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(url, "https://job-boards.greenhouse.io/acme/jobs/role-1");
+        assert_eq!(tombstone_count(&connection), 1);
+    }
+
+    #[test]
+    fn existing_canonical_url_match_updates_even_when_a_tombstone_matches() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let role = board_role("role-1", "Board Title", "acme");
+        let canonical = normalize_canonical_url(&role.url).unwrap();
+        connection
+            .execute(
+                "INSERT INTO jobs (
+                    id, company_id, title, url, canonical_url, source_external_id, status,
+                    posting_state, source, missing_from_sync_count, created_at, updated_at
+                 ) VALUES (
+                    'saved-row', ?1, 'Saved Title', ?2, ?3, 'other-id', 'wishlist',
+                    'active', 'greenhouse', 1, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z'
+                 )",
+                params![company.id, role.url, canonical],
+            )
+            .unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some("greenhouse"),
+            Some("role-1"),
+            &company.id,
+            "dismissed",
+        );
+
+        let result = apply_watch_sync(&connection, &watch.id, Ok(vec![role])).unwrap();
+        assert_eq!(result["created"], 0);
+        let jobs: i64 = connection
+            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 1);
+        let (title, external_id): (String, String) = connection
+            .query_row(
+                "SELECT title, source_external_id FROM jobs WHERE id = 'saved-row'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Board Title");
+        assert_eq!(external_id, "role-1");
+        assert_eq!(tombstone_count(&connection), 1);
+    }
+
+    #[test]
+    fn pruned_role_stays_gone_when_it_leaves_the_board_and_returns() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let role = board_role("role-1", "Platform Engineer", "acme");
+        let canonical = normalize_canonical_url(&role.url).unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some("greenhouse"),
+            Some("role-1"),
+            &company.id,
+            "dismissed",
+        );
+
+        let present = apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        assert_eq!(present["created"], 0);
+        let absent = apply_watch_sync(&connection, &watch.id, Ok(vec![])).unwrap();
+        assert_eq!(absent["created"], 0);
+        let returned = apply_watch_sync(&connection, &watch.id, Ok(vec![role])).unwrap();
+        assert_eq!(returned["created"], 0);
+        assert!(job_state(&connection, "role-1").is_none());
+        assert_eq!(tombstone_count(&connection), 1);
+    }
+
+    #[test]
+    fn widening_the_watch_filter_does_not_clear_a_tombstone() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let role = board_role("role-1", "Platform Engineer", "acme");
+        let canonical = normalize_canonical_url(&role.url).unwrap();
+        upsert_tombstone(
+            &connection,
+            &canonical,
+            Some("greenhouse"),
+            Some("role-1"),
+            &company.id,
+            "new",
+        );
+
+        let mut tight = FilterCriteria::match_all();
+        tight.title.include = vec!["nonexistent-token".into()];
+        set_global_criteria(&connection, &tight).unwrap();
+        let blocked = apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+        assert_eq!(blocked["created"], 0);
+
+        set_global_criteria(&connection, &FilterCriteria::match_all()).unwrap();
+        let widened = apply_watch_sync(&connection, &watch.id, Ok(vec![role])).unwrap();
+        assert_eq!(widened["created"], 0);
+        assert!(job_state(&connection, "role-1").is_none());
+        assert_eq!(tombstone_count(&connection), 1);
     }
 }
 

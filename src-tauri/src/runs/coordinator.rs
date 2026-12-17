@@ -2036,11 +2036,12 @@ fn insert_rejection(err: AppError) -> RunRejection {
 // Posting set (accept step 4)
 // ---------------------------------------------------------------------------
 
-/// One posting of a run being accepted.
-/// Time-based history retention (`maintenance::run_auto_maintenance`), at most
-/// once per 24 hours, after the count-based prune. Only the background worker
-/// and the CLI may VACUUM; the desktop app never does. Never fails a run.
-fn run_auto_maintenance_best_effort(conn: &Connection, run_id: &str, finished_at: &str) {
+/// Time-based history retention after the count-based prune.
+///
+/// The 24-hour prune gate and automatic VACUUM are separate. A desktop run may
+/// stamp a prune without vacuuming, and a LaunchAgent or CLI run inside that
+/// window can still vacuum. Never fails a run.
+pub(crate) fn run_auto_maintenance_best_effort(conn: &Connection, run_id: &str, finished_at: &str) {
     // The coordinator's clock (the wall clock in production), so time-based
     // retention agrees with the timestamps the run just wrote.
     let now = chrono::DateTime::parse_from_rfc3339(finished_at)
@@ -2060,6 +2061,8 @@ fn run_auto_maintenance_best_effort(conn: &Connection, run_id: &str, finished_at
                     counts.total(),
                     outcome.vacuumed
                 );
+            } else if outcome.vacuumed {
+                log::info!("[maintenance] vacuumed; history prune was not due");
             }
         }
         Err(err) => log::warn!("[maintenance] automatic history cleanup failed: {err}"),
@@ -2387,6 +2390,82 @@ mod tests {
                 .unwrap();
             assert_eq!(runs, 1);
         }
+    }
+
+    fn insert_triggered_run(conn: &Connection, id: &str, trigger: &str, at: &str) {
+        conn.execute(
+            "INSERT INTO runs (id, run_type, status, trigger, owner_pid, owns_runner_lock, started_at,
+                               finished_at, stages_json, last_seq, updated_at)
+             VALUES (?1,'jobs_cycle','completed',?2,1,0,?3,?3,'[]',0,?3)",
+            params![id, trigger, at],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn launchd_vacuums_when_prune_is_skipped_and_other_triggers_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("t.db")).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        crate::db::migrate::migrate(&conn).unwrap();
+        crate::maintenance::pad_freelist_at_least(
+            &conn,
+            crate::maintenance::AUTO_VACUUM_MIN_FREE_BYTES,
+        );
+        let at = "2026-11-28T12:00:00.000Z";
+        let now = chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        crate::maintenance::stamp_prune(&conn, now).unwrap();
+        let free = crate::maintenance::footprint(&conn).unwrap().freelist_bytes;
+        assert!(free >= crate::maintenance::AUTO_VACUUM_MIN_FREE_BYTES);
+
+        for (id, trigger) in [
+            ("legacy", Trigger::LegacyCommand.as_str()),
+            ("retry", Trigger::Retry.as_str()),
+            ("desk", Trigger::Desktop.as_str()),
+        ] {
+            insert_triggered_run(&conn, id, trigger, at);
+            run_auto_maintenance_best_effort(&conn, id, at);
+            assert!(
+                crate::maintenance::get_setting(&conn, crate::maintenance::LAST_VACUUM_KEY)
+                    .unwrap()
+                    .is_none(),
+                "{trigger} must not vacuum"
+            );
+            assert_eq!(
+                crate::maintenance::footprint(&conn).unwrap().freelist_bytes,
+                free,
+                "{trigger} changed the freelist"
+            );
+        }
+        run_auto_maintenance_best_effort(&conn, "missing-run", at);
+        assert!(
+            crate::maintenance::get_setting(&conn, crate::maintenance::LAST_VACUUM_KEY)
+                .unwrap()
+                .is_none()
+        );
+
+        insert_triggered_run(&conn, "agent", Trigger::Launchd.as_str(), at);
+        run_auto_maintenance_best_effort(&conn, "agent", at);
+
+        assert_eq!(
+            crate::maintenance::get_setting(&conn, crate::maintenance::LAST_VACUUM_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(at)
+        );
+        assert_eq!(
+            crate::maintenance::get_setting(&conn, crate::maintenance::LAST_PRUNE_KEY)
+                .unwrap()
+                .as_deref(),
+            Some(at),
+            "vacuum-only pass must leave the prune stamp"
+        );
+        assert_eq!(
+            crate::maintenance::footprint(&conn).unwrap().freelist_bytes,
+            0
+        );
     }
 
     const T0: &str = "2026-03-01T10:00:00.000Z";

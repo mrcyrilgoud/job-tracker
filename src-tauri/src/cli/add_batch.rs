@@ -3247,6 +3247,103 @@ mod tests {
         assert_eq!(crate::cli::handlers::csv_sync_count(), 0);
     }
 
+    fn upsert_tombstone(
+        conn: &Connection,
+        canonical_url: &str,
+        source: Option<&str>,
+        source_external_id: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO watch_prune_tombstones (
+                canonical_url, source, source_external_id, company_id, disposition, pruned_at
+             ) VALUES (?1, ?2, ?3, NULL, 'new', '2026-12-01T00:00:00.000Z')",
+            params![canonical_url, source, source_external_id],
+        )
+        .unwrap();
+    }
+
+    fn tombstone_urls(conn: &Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT canonical_url FROM watch_prune_tombstones ORDER BY canonical_url")
+            .unwrap();
+        stmt.query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<String>, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn batch_add_clears_a_tombstone_for_a_moved_provider_url() {
+        let (_temp, paths, conn) = temp_db();
+        let old_url = "https://boards.greenhouse.io/acme/jobs/5202369008";
+        let new_url = "https://job-boards.greenhouse.io/acme/jobs/5202369008";
+        let old_canonical = normalize_canonical_url(old_url).unwrap();
+        let unrelated = normalize_canonical_url("https://jobs.lever.co/other/abc-999").unwrap();
+        upsert_tombstone(
+            &conn,
+            &old_canonical,
+            Some("greenhouse"),
+            Some("5202369008"),
+        );
+        upsert_tombstone(&conn, &unrelated, Some("lever"), Some("abc-999"));
+        drop(conn);
+
+        let text =
+            format!("{{\"url\":{new_url:?},\"title\":\"Moved role\",\"company\":\"Acme\"}}\n");
+        run_batch(&paths, &text, write_options(false, false))
+            .await
+            .expect("batch add");
+        let summary = take_add_batch_summary().unwrap();
+        assert_eq!(summary["added"], 1);
+        assert_eq!(summary["results"][0]["outcome"], "added");
+
+        let conn = Connection::open(&paths.db_path).unwrap();
+        assert_eq!(tombstone_urls(&conn), vec![unrelated]);
+        let stored: String = conn
+            .query_row("SELECT canonical_url FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, normalize_canonical_url(new_url).unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_batch_rolls_back_the_tombstone_delete() {
+        let (_temp, paths, conn) = temp_db();
+        let url = "https://example.com/jobs/roll-ok";
+        let canonical = normalize_canonical_url(url).unwrap();
+        upsert_tombstone(&conn, &canonical, None, None);
+        conn.execute_batch(
+            "CREATE TRIGGER reject_marked_insert BEFORE INSERT ON jobs
+             WHEN NEW.url LIKE '%/roll-fail%'
+             BEGIN
+               SELECT RAISE(ABORT, 'marked insert rejected');
+             END;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let text = "\
+{\"url\":\"https://example.com/jobs/roll-ok\",\"title\":\"Keep role\",\"company\":\"Acme\"}
+{\"url\":\"https://example.com/jobs/roll-fail\",\"title\":\"Bad role\",\"company\":\"Acme\"}
+";
+        let error = run_batch(&paths, text, write_options(false, false))
+            .await
+            .expect_err("all-or-nothing failure");
+        assert_eq!(
+            error.code_parts().code,
+            crate::cli::BATCH_UPDATE_FAILED_CODE
+        );
+        let summary = take_add_batch_summary().unwrap();
+        let failed = summary["results"][1]["error"].as_str().unwrap();
+        assert!(failed.contains("marked insert rejected"), "{failed}");
+
+        let conn = Connection::open(&paths.db_path).unwrap();
+        assert_eq!(tombstone_urls(&conn), vec![canonical]);
+        let jobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM jobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(jobs, 0);
+    }
+
     fn add_row_result(ok: bool, line: usize, outcome: &'static str) -> AddRowResult {
         AddRowResult {
             ok,
