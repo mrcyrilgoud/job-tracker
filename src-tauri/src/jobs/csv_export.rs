@@ -5,7 +5,7 @@
 //! (never the UI mutex) and holds a file lock across the CSV + sync write.
 
 use std::fs::OpenOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +16,7 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::error::{AppError, AppResult};
-use crate::jobs::csv::export_jobs_csv;
+use crate::jobs::csv::{csv_has_external_changes, export_jobs_csv};
 use crate::jobs::csv_config::{active_csv_path, csv_lock_path};
 use crate::util::now_iso;
 
@@ -153,9 +153,16 @@ fn export_with_own_connection(
 ) -> AppResult<()> {
     let conn = open_export_conn(db_path)?;
     let csv_path = active_csv_path(&conn, default_csv_path)?;
-    let lock_path = csv_lock_path(&csv_path);
-    with_csv_file_lock(&lock_path, || {
-        export_jobs_csv(&conn, &csv_path, None)?;
+    refresh_csv_mirror(&conn, &csv_path)
+}
+
+/// Leave pending spreadsheet edits and their baseline in place for the next
+/// merge. Explicit replacement uses `export_jobs_csv` directly.
+pub(crate) fn refresh_csv_mirror(conn: &Connection, csv_path: &Path) -> AppResult<()> {
+    with_csv_file_lock(&csv_lock_path(csv_path), || {
+        if !csv_has_external_changes(csv_path)? {
+            export_jobs_csv(conn, csv_path, None)?;
+        }
         Ok(())
     })
 }
@@ -207,6 +214,63 @@ mod tests {
     use rusqlite::OptionalExtension;
     use std::sync::atomic::AtomicUsize;
     use tempfile::tempdir;
+
+    #[test]
+    fn background_export_preserves_pending_edits_and_sync_respects_deleted_jobs() {
+        use crate::jobs::csv::sync_jobs_csv_with_disk;
+        use crate::jobs::service::{delete_job, get_job_by_id};
+
+        let directory = tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(directory.path().to_path_buf());
+        let conn = open_export_conn(&paths.db_path).unwrap();
+        migrate(&conn).unwrap();
+        let (keep, _) = create_job_from_url(
+            &conn,
+            "https://example.test/keep",
+            "Keep role",
+            Some("QA Labs"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (remove, _) = create_job_from_url(
+            &conn,
+            "https://example.test/remove",
+            "Remove role",
+            Some("QA Labs"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        export_with_own_connection(&paths.db_path, &paths.jobs_csv_path).unwrap();
+
+        let edited = std::fs::read_to_string(&paths.jobs_csv_path)
+            .unwrap()
+            .replace("Keep role", "Pending CSV title");
+        std::fs::write(&paths.jobs_csv_path, &edited).unwrap();
+        delete_job(&conn, &remove.id).unwrap();
+        export_with_own_connection(&paths.db_path, &paths.jobs_csv_path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&paths.jobs_csv_path).unwrap(),
+            edited
+        );
+
+        let (imported, _) = sync_jobs_csv_with_disk(&paths.db_path, &paths.jobs_csv_path).unwrap();
+        assert_eq!(imported.unwrap().summary.updated, 1);
+        assert_eq!(
+            get_job_by_id(&conn, &keep.id).unwrap().unwrap().title,
+            "Pending CSV title"
+        );
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM jobs", [], |row| row.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+    }
 
     #[test]
     fn export_connection_does_not_run_schema_migrations() {

@@ -23,8 +23,8 @@ use crate::cli::output::{
 };
 use crate::db::paths::DataPaths;
 use crate::error::{map_sqlite, AppError, AppResult};
-use crate::jobs::csv::export_jobs_csv;
 use crate::jobs::csv_config::active_csv_path;
+use crate::jobs::csv_export::refresh_csv_mirror;
 use crate::jobs::metadata::resolve_job_metadata;
 use crate::jobs::service::{
     add_job_event, archive_job, create_job_from_url_with_careers, date_column, date_from_boundary,
@@ -403,7 +403,7 @@ pub(crate) fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
     #[cfg(test)]
     CSV_SYNC_COUNT.with(|count| count.set(count.get() + 1));
     if let Ok(csv_path) = active_csv_path(conn, &paths.jobs_csv_path) {
-        if let Err(e) = export_jobs_csv(conn, &csv_path, None) {
+        if let Err(e) = refresh_csv_mirror(conn, &csv_path) {
             log::warn!("CSV export after CLI mutation failed: {e}");
         }
     }

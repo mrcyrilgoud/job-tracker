@@ -17,7 +17,7 @@ import {
 } from "@/components/EmploymentStabilitySelect";
 import { FavoriteButton } from "@/components/FavoriteButton";
 import { AlertIcon, ArchiveIcon, ArrowUpRightIcon, CheckIcon, TrashIcon } from "@/components/icons";
-import { api } from "@/lib/api";
+import { api, type UpdateJobInput } from "@/lib/api";
 import { jobStatuses, type JobDetail, type JobStatus, type PostingState } from "@/lib/schema";
 import {
   checkResultNote,
@@ -253,26 +253,32 @@ export function JobDetailClient({
     setError(null);
     const attempted = draft;
     try {
-      const updates = {
-        title: attempted.title,
-        companyName: attempted.companyName,
-        status: attempted.status,
-        appliedAt: attempted.appliedAt ? new Date(attempted.appliedAt).toISOString() : null,
-        notes: attempted.notes,
-        description: attempted.description,
-        isNewFromWatch: false,
-        isFavorite: attempted.isFavorite,
-        appeal: attempted.appeal,
-        applicationEase: attempted.applicationEase,
-        salaryMin: attempted.salaryMin.trim() === "" ? null : Number(attempted.salaryMin),
-        salaryMax: attempted.salaryMax.trim() === "" ? null : Number(attempted.salaryMax),
-        ...(attempted.companyStability !== saved.companyStability
-          ? { companyStability: attempted.companyStability }
-          : {}),
-        ...(attempted.employmentStability !== saved.employmentStability
-          ? { employmentStability: attempted.employmentStability }
-          : {}),
-      };
+      const updates: UpdateJobInput = {};
+      if (attempted.title !== saved.title) updates.title = attempted.title;
+      if (attempted.companyName !== saved.companyName) updates.companyName = attempted.companyName;
+      if (attempted.status !== saved.status) updates.status = attempted.status;
+      if (attempted.appliedAt !== saved.appliedAt) {
+        updates.appliedAt = attempted.appliedAt ? new Date(attempted.appliedAt).toISOString() : null;
+      }
+      if (attempted.notes !== saved.notes) updates.notes = attempted.notes;
+      if (attempted.description !== saved.description) updates.description = attempted.description;
+      if (attempted.isFavorite !== saved.isFavorite) updates.isFavorite = attempted.isFavorite;
+      if (attempted.appeal !== saved.appeal) updates.appeal = attempted.appeal;
+      if (attempted.applicationEase !== saved.applicationEase) {
+        updates.applicationEase = attempted.applicationEase;
+      }
+      if (attempted.salaryMin !== saved.salaryMin) {
+        updates.salaryMin = attempted.salaryMin.trim() === "" ? null : Number(attempted.salaryMin);
+      }
+      if (attempted.salaryMax !== saved.salaryMax) {
+        updates.salaryMax = attempted.salaryMax.trim() === "" ? null : Number(attempted.salaryMax);
+      }
+      if (attempted.companyStability !== saved.companyStability) {
+        updates.companyStability = attempted.companyStability;
+      }
+      if (attempted.employmentStability !== saved.employmentStability) {
+        updates.employmentStability = attempted.employmentStability;
+      }
       const result = await api.updateJob(jobId, updates);
       const detail = result.detail;
       setScoreDetails(scoreDetailsFromCompany(detail.company));
@@ -292,8 +298,14 @@ export function JobDetailClient({
         salaryMax: detail.job.salaryMax === null ? "" : String(detail.job.salaryMax),
       };
       setSaved(baseline);
-      // If the user typed more while save was in flight, keep the newer draft.
-      setDraft((current) => (draftsMatch(current, attempted) ? baseline : current));
+      // Keep only newer local edits over the fresh values returned by the save.
+      setDraft((current) => {
+        const merged = { ...baseline };
+        for (const key of Object.keys(current) as (keyof Draft)[]) {
+          if (current[key] !== attempted[key]) Object.assign(merged, { [key]: current[key] });
+        }
+        return merged;
+      });
       setJustSaved(true);
       onUpdated({ detail, mode: "save" });
     } catch (err) {

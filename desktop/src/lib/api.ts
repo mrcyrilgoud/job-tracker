@@ -336,7 +336,7 @@ export const api = {
     call<{ document: Document; attachment?: unknown }>("import_document", { input }),
 
   attachDocument: (jobId: string, documentId: string, kind: DocumentKind) =>
-    call<{ attachment: unknown }>("attach_document", { jobId, documentId, kind }),
+    call<{ attachment: unknown }>("attach_document", { input: { jobId, documentId, kind } }),
 
   openDocument: (documentId: string) => call<{ ok: boolean }>("open_document", { documentId }),
 

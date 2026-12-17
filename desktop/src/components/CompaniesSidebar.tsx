@@ -233,7 +233,7 @@ export const CompaniesSidebar = memo(function CompaniesSidebar({
             type="search"
             value={search}
             onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search companies…"
+            placeholder="Search…"
             aria-label="Search companies"
             className="field min-w-0 flex-1 py-2 text-xs"
           />

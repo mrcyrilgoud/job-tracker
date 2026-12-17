@@ -40,7 +40,7 @@ const initial = {
   employmentStability: null,
   employmentStabilityRationale: null,
   employmentStabilityCitations: null,
-  salaryMin: null,
+  salaryMin: null as number | null,
   salaryMax: null,
 };
 
@@ -145,6 +145,40 @@ it("sends only the changed company score fields", async () => {
   expect(payload).not.toHaveProperty("companyStability");
 });
 
+it("saves only the edited field and displays concurrent CLI changes returned by the save", async () => {
+  apiMocks.updateJob.mockResolvedValue({
+    detail: {
+      ...detailWith(2),
+      job: {
+        ...detailWith(2).job,
+        title: "CLI updated title",
+        salaryMin: 131000,
+        notes: "Native QA note",
+      },
+    },
+  });
+  render(undefined, { salaryMin: 120000 });
+  const notes = [...container.querySelectorAll("textarea")].find((field) =>
+    field.placeholder.startsWith("Anything worth remembering"),
+  )!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+      notes,
+      "Native QA note",
+    );
+    notes.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await act(async () => saveButton().click());
+
+  expect(apiMocks.updateJob).toHaveBeenCalledWith("job-1", { notes: "Native QA note" });
+  expect(container.querySelector<HTMLInputElement>('input[aria-label="Job title"]')?.value).toBe(
+    "CLI updated title",
+  );
+  expect(
+    container.querySelector<HTMLInputElement>('input[placeholder="Minimum (optional)"]')?.value,
+  ).toBe("131000");
+});
+
 it("shows read-only rationale and citation links only for scored companies", () => {
   render(undefined, {
     companyStability: 4,
@@ -213,13 +247,7 @@ it("preserves posting scores and favorites while changing only employment stabil
   choose(container.querySelector<HTMLSelectElement>("#job-employment-stability")!, "4");
   await act(async () => saveButton().click());
 
-  expect(apiMocks.updateJob.mock.calls[0][1]).toMatchObject({
-    appeal: 4,
-    applicationEase: 2,
-    isFavorite: true,
-    employmentStability: 4,
-  });
-  expect(apiMocks.updateJob.mock.calls[0][1]).not.toHaveProperty("companyStability");
+  expect(apiMocks.updateJob.mock.calls[0][1]).toEqual({ employmentStability: 4 });
   expect(onUpdated.mock.calls[0][0].detail.job).toMatchObject({
     appeal: 4,
     applicationEase: 2,

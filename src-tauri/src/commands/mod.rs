@@ -31,7 +31,7 @@ use crate::jobs::csv_config::{
     clear_custom_csv_path, csv_lock_path, get_csv_config, set_custom_csv_path, validate_csv_path,
     CsvConfig,
 };
-use crate::jobs::csv_export::{open_csv_command_conn, with_csv_file_lock};
+use crate::jobs::csv_export::{open_csv_command_conn, refresh_csv_mirror, with_csv_file_lock};
 use crate::jobs::metadata::{resolve_job_metadata, JobMetadata};
 use crate::jobs::posting_check::fetch::HttpPostingFetcher;
 use crate::jobs::service::{
@@ -1736,10 +1736,8 @@ pub async fn csv_reset_config(state: State<'_, AppState>) -> AppResult<CsvConfig
         .with_exclusive(move || {
             let previous = app_state.with_db(|conn| get_csv_config(conn, &paths.jobs_csv_path))?;
             app_state.with_db(|conn| clear_custom_csv_path(conn, &paths.jobs_csv_path))?;
-            let result = with_csv_file_lock(&csv_lock_path(&default_csv_path), || {
-                let conn = open_csv_command_conn(&paths.db_path)?;
-                export_jobs_csv(&conn, &default_csv_path, None).map(|_| ())
-            });
+            let result = open_csv_command_conn(&paths.db_path)
+                .and_then(|conn| refresh_csv_mirror(&conn, &default_csv_path));
             if let Err(error) = result {
                 restore_csv_config(&app_state, &paths, &previous)?;
                 return Err(error);

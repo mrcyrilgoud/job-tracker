@@ -43,6 +43,8 @@ Or pass `--data-dir` on every command. Do not assume cwd/`data/` matches the GUI
 
 Always pass **`--json`** for automation. Use **`-q` / `--quiet`** when you only want the payload (less status noise on stderr/stdout).
 
+When `jobs.csv` has pending external edits, ordinary CLI and desktop writes leave the CSV and its sync baseline in place. The next `jt sync` merges those edits, preserves database deletions made since the last export, and refreshes the mirror. An explicit CSV replacement still discards pending edits.
+
 ### Commands agents actually use
 
 | Goal | Example |

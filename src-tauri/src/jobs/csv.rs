@@ -946,6 +946,21 @@ fn import_jobs_csv_inner(
     let tx = background
         .then(|| Transaction::new_unchecked(&conn, TransactionBehavior::Immediate))
         .transpose()?;
+    if background {
+        // A row still present in a pending edit may have been deleted from
+        // SQLite since the last export. Keep that deletion during the merge.
+        let mut pending_rows = Vec::with_capacity(csv_rows.len());
+        for row in csv_rows {
+            if let Some(id) = row.id.as_deref() {
+                if sync.rows.contains_key(id) && get_job_by_id(&conn, id)?.is_none() {
+                    result.summary.skipped += 1;
+                    continue;
+                }
+            }
+            pending_rows.push(row);
+        }
+        csv_rows = pending_rows;
+    }
     let score_plans = plan_score_cells(&conn, &sync, &csv_rows, &mode, &mut result)?;
     for row in &csv_rows {
         match process_row(
@@ -1288,6 +1303,12 @@ pub(crate) fn csv_has_external_changes(csv_path: &Path) -> AppResult<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
+    if !metadata.is_file() {
+        return Err(AppError::from(format!(
+            "CSV path is not a file: {}",
+            csv_path.display()
+        )));
+    }
     let modified = chrono::DateTime::<chrono::Utc>::from(metadata.modified()?);
     let exported = read_sync_state(csv_path)
         .last_export_at

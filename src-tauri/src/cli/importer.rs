@@ -789,7 +789,7 @@ pub fn apply_import(
 
     if !plan.summary.applied.is_empty() {
         let csv_path = crate::jobs::csv_config::active_csv_path(conn, &paths.jobs_csv_path)?;
-        if let Err(error) = crate::jobs::csv::export_jobs_csv(conn, &csv_path, None) {
+        if let Err(error) = crate::jobs::csv_export::refresh_csv_mirror(conn, &csv_path) {
             plan.summary.failed.push(ImportItem::file_warning(format!(
                 "CSV mirror refresh failed: {error}"
             )));

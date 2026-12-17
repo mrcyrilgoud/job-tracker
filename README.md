@@ -90,6 +90,7 @@ Release builds may one-time migrate from a legacy repo `data/` tree into Applica
 - If the stored company score changed since the sidecar baseline, the stored value wins: the CSV score is reported as a conflict and does not overwrite the stored value. Invalid score cells must be an integer from 1 to 5 or blank; the entire row is skipped and reported with its row number and field/value, while other rows continue.
 - A CSV import with **dry run** enabled reports the planned changes without writing jobs or scores. After a non-dry-run import, the mirror is exported again and the `.sync.json` sidecar baselines are rewritten to the current stored values.
 - Conflicts (merge mode): DB wins when both sides changed since last export
+- Desktop and CLI edits leave a pending CSV edit in place until the next sync. Sync merges the pending edit and keeps deletions made in Job Tracker since the last export.
 - Blank `id` + url/title/company creates a job; missing CSV rows do not delete jobs
 - By default, the mirror is `<data directory>/jobs.csv`. In **Settings**, choose another local
   `.csv` file to keep that mirror elsewhere; the app and background worker use the same saved
