@@ -28,7 +28,7 @@ const CSV_RECOVERY_ARGS: &str = "watches prune --refresh-csv-only";
 const VACUUM_RECOVERY_ARGS: &str = "watches prune --vacuum-only --yes";
 const CSV_DIRTY_CODE: &str = "watch_prune_csv_dirty";
 
-const SUPPORTED_SCHEMA_VERSIONS: [i64; 2] = [1, 2];
+const SUPPORTED_SCHEMA_VERSIONS: [i64; 3] = [1, 2, 3];
 
 /// Filters shared by the read-only preview and by later revalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
