@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::ats::{list_jobs, usable_external_id, AtsJob};
 use crate::companies::get_watch;
 use crate::error::{map_sqlite, AppError, AppResult};
-use crate::filtering::engine::{matches, JobView};
+use crate::filtering::engine::{CompiledCriteria, JobView};
 use crate::filtering::model::FilterCriteria;
 use crate::filtering::resolver::{load_alias_table, resolve_effective_criteria};
 use crate::jobs::service::watch_prune_blocks_posting;
@@ -129,6 +129,7 @@ fn apply_watch_sync_inner(
     let criteria = resolve_effective_criteria(conn, &watch.company_id, &watch.provider)
         .unwrap_or_else(|_| FilterCriteria::match_all());
     let aliases = load_alias_table(conn)?;
+    let compiled_criteria = CompiledCriteria::compile(&criteria, &aliases);
 
     let mut created = 0usize;
     let mut reactivated = 0usize;
@@ -139,15 +140,15 @@ fn apply_watch_sync_inner(
         let external_id = usable_external_id(&remote.external_id);
         // Filtering supplies an inclusion hint. Tombstones independently
         // suppress inserts of previously pruned postings.
-        let included = matches(
-            &criteria,
-            &aliases,
-            JobView {
-                title: &remote.title,
-                location: remote.location.as_deref(),
-            },
-        )
-        .included;
+        let included = compiled_criteria
+            .matches(
+                &aliases,
+                JobView {
+                    title: &remote.title,
+                    location: remote.location.as_deref(),
+                },
+            )
+            .included;
         let included_int = i64::from(included);
         let local_job = external_id
             .and_then(|id| existing_by_external_id.get(id))

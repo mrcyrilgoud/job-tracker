@@ -2526,18 +2526,16 @@ fn scan_watch_rows<T>(
             let location: Option<String> = row.get(offset + 4)?;
             let updated: String = row.get(offset + 5)?;
             last = Some((updated, id));
-            let criteria = cache
-                .resolve(conn, &company, &source)
-                .unwrap_or_else(|_| crate::filtering::model::FilterCriteria::match_all());
-            if crate::filtering::engine::matches(
-                &criteria,
-                &aliases,
-                crate::filtering::engine::JobView {
-                    title: &title,
-                    location: location.as_deref(),
-                },
-            )
-            .included
+            let compiled = cache.resolve_compiled(conn, &aliases, &company, &source);
+            if compiled
+                .matches(
+                    &aliases,
+                    crate::filtering::engine::JobView {
+                        title: &title,
+                        location: location.as_deref(),
+                    },
+                )
+                .included
             {
                 positions.push(map(row)?);
                 if args.limit.is_some_and(|limit| positions.len() >= limit) {
