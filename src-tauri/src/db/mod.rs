@@ -18,10 +18,11 @@ pub use paths::{resolve_data_dir, DataPaths};
 // or bootstrap work so existing databases run the complete migration again.
 //
 // Version 2 adds `watch_prune_tombstones` and `jobs.watch_prune_edit_tracked`.
+// Version 3 adds composite cursor and careers-page indexes.
 // Restart the desktop app and replace any active runner still using the old
 // binary before the first destructive watch prune, so older sync code cannot
 // bypass tombstones.
-pub(crate) const SCHEMA_VERSION: i64 = 2;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 pub(crate) fn schema_is_current(conn: &Connection) -> AppResult<bool> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -35,6 +36,8 @@ pub(crate) fn schema_is_current(conn: &Connection) -> AppResult<bool> {
 
 /// Apply the standard SQLite settings and schema used by app database handles.
 pub(crate) fn configure_app_connection(conn: &Connection) -> AppResult<()> {
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "busy_timeout", 5000i32)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     if schema_is_current(conn)? {
@@ -243,7 +246,7 @@ mod tests {
 
     fn assert_schema_version_2(conn: &Connection) {
         assert_eq!(user_version(conn), SCHEMA_VERSION);
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
         assert_eq!(
             count(
                 conn,

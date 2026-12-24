@@ -45,6 +45,223 @@ type JobResultsProps = {
   jobActions: RefObject<JobResultActions>;
 };
 
+type JobListRowProps = {
+  item: JobListSummary;
+  isArchivedFilter: boolean;
+  selected: boolean;
+  selectionDisabled: boolean;
+  togglingFavorite: boolean;
+  statusPending: boolean;
+  statusError?: string;
+  jobActions: RefObject<JobResultActions>;
+};
+
+const JobListRow = memo(function JobListRow({
+  item,
+  isArchivedFilter,
+  selected,
+  selectionDisabled,
+  togglingFavorite,
+  statusPending,
+  statusError,
+  jobActions,
+}: JobListRowProps) {
+  const { job, companyName } = item;
+  const postingInfo = postingStateMatters(job.status)
+    ? postingStatePresentation(job.postingState, job.lastCheckedAt)
+    : null;
+  const source = jobSourceLabel(job.source);
+
+  return (
+    <li className={`archived-selection-row relative ${selected ? "is-selected" : ""}`}>
+      <Link
+        to={`/jobs/${job.id}`}
+        className={`card group block p-5 hover:shadow-[var(--shadow-md)] ${
+          isArchivedFilter ? "archived-job-card pl-12" : ""
+        } ${selected ? "is-selected" : ""}`}
+      >
+        <div className="flex min-w-0 flex-col gap-3">
+          <div className="min-w-0 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {job.status !== "archived" ? (
+                <StatusQuickChange
+                  currentStatus={job.status}
+                  pending={statusPending}
+                  error={statusError}
+                  onRetry={() => jobActions.current.retryStatus(job.id)}
+                  onStatusChange={(nextStatus) => jobActions.current.handleUpdateStatus(job.id, nextStatus)}
+                />
+              ) : (
+                <span className="pill bg-[var(--stone-soft)] text-[var(--stone-ink)]">Archived</span>
+              )}
+              {postingInfo ? (
+                <span className={`pill ${toneClasses[postingInfo.tone]}`}>
+                  <span className="pill-dot" />
+                  {postingInfo.label}
+                </span>
+              ) : null}
+              {job.isNewFromWatch ? (
+                <span className="pill bg-[var(--accent-soft)] text-[var(--accent-ink)]">
+                  New
+                </span>
+              ) : null}
+            </div>
+            <p className="break-words font-display text-lg font-medium leading-snug">{job.title}</p>
+            <p className="text-sm text-[var(--muted)]">
+              {companyName}
+              {job.appliedAt
+                ? ` · Applied ${formatDistanceToNow(new Date(job.appliedAt), {
+                    addSuffix: true,
+                  })}`
+                : ""}
+            </p>
+            {source ? <p className="text-xs text-[var(--faint)]">{source}</p> : null}
+          </div>
+          <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
+            <div
+              className="flex items-center gap-1.5"
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              <label
+                htmlFor={`appeal-${job.id}`}
+                className="text-xs text-[var(--faint)]"
+                title={APPEAL_SCALE_LABEL}
+              >
+                Appeal
+              </label>
+              <AppealSelect
+                id={`appeal-${job.id}`}
+                value={job.appeal}
+                compact
+                onChange={(appeal) => void jobActions.current.handleSetAppeal(job.id, appeal)}
+              />
+            </div>
+            <div
+              className="flex items-center gap-1.5"
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              <label
+                htmlFor={`application-ease-${job.id}`}
+                className="text-xs text-[var(--faint)]"
+                title={APPLICATION_EASE_SCALE_LABEL}
+              >
+                Ease
+              </label>
+              <ApplicationEaseSelect
+                id={`application-ease-${job.id}`}
+                value={job.applicationEase}
+                compact
+                onChange={(applicationEase) =>
+                  void jobActions.current.handleSetApplicationEase(job.id, applicationEase)
+                }
+              />
+            </div>
+            <div
+              className="flex items-center gap-1.5"
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              <label
+                htmlFor={`stability-${job.id}`}
+                className="text-xs text-[var(--faint)]"
+                title={COMPANY_STABILITY_SCALE_LABEL}
+              >
+                Company
+              </label>
+              <CompanyStabilitySelect
+                id={`stability-${job.id}`}
+                value={job.companyStability}
+                compact
+                onChange={(companyStability) =>
+                  void jobActions.current.handleSetCompanyStability(job.id, companyStability)
+                }
+              />
+            </div>
+            <div
+              className="flex items-center gap-1.5"
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+              }}
+            >
+              <label
+                htmlFor={`employment-stability-${job.id}`}
+                className="text-xs text-[var(--faint)]"
+                title={EMPLOYMENT_STABILITY_SCALE_LABEL}
+              >
+                Employment
+              </label>
+              <EmploymentStabilitySelect
+                id={`employment-stability-${job.id}`}
+                value={job.employmentStability}
+                compact
+                onChange={(employmentStability) =>
+                  void jobActions.current.handleSetEmploymentStability(job.id, employmentStability)
+                }
+              />
+            </div>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void jobActions.current.handleToggleArchive(job.id, job.status);
+              }}
+              className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--accent)] transition-colors"
+              title={job.status === "archived" ? "Restore to active" : "Archive role"}
+            >
+              <ArchiveIcon size={16} />
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                jobActions.current.requestDeleteJob({ id: job.id, title: job.title, companyName });
+              }}
+              className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition-colors"
+              title="Delete role"
+            >
+              <TrashIcon size={16} />
+            </button>
+            <FavoriteButton
+              isFavorite={job.isFavorite}
+              onToggle={() => jobActions.current.handleToggleFavorite(job.id)}
+              disabled={togglingFavorite}
+            />
+            <p className="text-xs text-[var(--faint)] ml-1">
+              Updated{" "}
+              {formatDistanceToNow(new Date(job.updatedAt), { addSuffix: true })}
+            </p>
+          </div>
+        </div>
+      </Link>
+      {isArchivedFilter ? (
+        <input
+          type="checkbox"
+          checked={selected}
+          disabled={selectionDisabled}
+          onChange={() => jobActions.current.toggleJobSelection(job.id)}
+          aria-label={`Select ${job.title} at ${companyName}`}
+          className="archived-selection-checkbox absolute left-5 top-6 z-10 h-4 w-4 cursor-pointer accent-[var(--accent)] disabled:cursor-wait"
+        />
+      ) : null}
+    </li>
+  );
+});
+
 export const JobResults = memo(function JobResults({
   jobs,
   viewMode,
@@ -75,204 +292,19 @@ export const JobResults = memo(function JobResults({
       />
     ) : (
       <ul className="space-y-3">
-        {jobs.map(({ job, companyName }) => {
-          const postingInfo = postingStateMatters(job.status)
-            ? postingStatePresentation(job.postingState, job.lastCheckedAt)
-            : null;
-          const source = jobSourceLabel(job.source);
-          const selected = selectedJobIds.has(job.id);
-          return (
-            <li
-              key={job.id}
-              className={`archived-selection-row relative ${selected ? "is-selected" : ""}`}
-            >
-              <Link
-                to={`/jobs/${job.id}`}
-                className={`card group block p-5 hover:shadow-[var(--shadow-md)] ${
-                  isArchivedFilter ? "archived-job-card pl-12" : ""
-                } ${selected ? "is-selected" : ""}`}
-              >
-                <div className="flex min-w-0 flex-col gap-3">
-                  <div className="min-w-0 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {job.status !== "archived" ? (
-                        <StatusQuickChange
-                          currentStatus={job.status}
-                          pending={statusChanges[job.id]?.pending ?? false}
-                          error={statusChanges[job.id]?.error}
-                          onRetry={() => jobActions.current.retryStatus(job.id)}
-                          onStatusChange={(nextStatus) => jobActions.current.handleUpdateStatus(job.id, nextStatus)}
-                        />
-                      ) : (
-                        <span className="pill bg-[var(--stone-soft)] text-[var(--stone-ink)]">Archived</span>
-                      )}
-                      {postingInfo ? (
-                        <span className={`pill ${toneClasses[postingInfo.tone]}`}>
-                          <span className="pill-dot" />
-                          {postingInfo.label}
-                        </span>
-                      ) : null}
-                      {job.isNewFromWatch ? (
-                        <span className="pill bg-[var(--accent-soft)] text-[var(--accent-ink)]">
-                          New
-                        </span>
-                      ) : null}
-                    </div>
-                    <p className="break-words font-display text-lg font-medium leading-snug">{job.title}</p>
-                    <p className="text-sm text-[var(--muted)]">
-                      {companyName}
-                      {job.appliedAt
-                        ? ` · Applied ${formatDistanceToNow(new Date(job.appliedAt), {
-                            addSuffix: true,
-                          })}`
-                        : ""}
-                    </p>
-                    {source ? <p className="text-xs text-[var(--faint)]">{source}</p> : null}
-                  </div>
-                  <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
-                    <div
-                      className="flex items-center gap-1.5"
-                      onMouseDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                      }}
-                    >
-                      <label
-                        htmlFor={`appeal-${job.id}`}
-                        className="text-xs text-[var(--faint)]"
-                        title={APPEAL_SCALE_LABEL}
-                      >
-                        Appeal
-                      </label>
-                      <AppealSelect
-                        id={`appeal-${job.id}`}
-                        value={job.appeal}
-                        compact
-                        onChange={(appeal) => void jobActions.current.handleSetAppeal(job.id, appeal)}
-                      />
-                    </div>
-                    <div
-                      className="flex items-center gap-1.5"
-                      onMouseDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                      }}
-                    >
-                      <label
-                        htmlFor={`application-ease-${job.id}`}
-                        className="text-xs text-[var(--faint)]"
-                        title={APPLICATION_EASE_SCALE_LABEL}
-                      >
-                        Ease
-                      </label>
-                      <ApplicationEaseSelect
-                        id={`application-ease-${job.id}`}
-                        value={job.applicationEase}
-                        compact
-                        onChange={(applicationEase) =>
-                          void jobActions.current.handleSetApplicationEase(job.id, applicationEase)
-                        }
-                      />
-                    </div>
-                    <div
-                      className="flex items-center gap-1.5"
-                      onMouseDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                      }}
-                    >
-                      <label
-                        htmlFor={`stability-${job.id}`}
-                        className="text-xs text-[var(--faint)]"
-                        title={COMPANY_STABILITY_SCALE_LABEL}
-                      >
-                        Company
-                      </label>
-                      <CompanyStabilitySelect
-                        id={`stability-${job.id}`}
-                        value={job.companyStability}
-                        compact
-                        onChange={(companyStability) =>
-                          void jobActions.current.handleSetCompanyStability(job.id, companyStability)
-                        }
-                      />
-                    </div>
-                    <div
-                      className="flex items-center gap-1.5"
-                      onMouseDown={(event) => event.stopPropagation()}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        event.stopPropagation();
-                      }}
-                    >
-                      <label
-                        htmlFor={`employment-stability-${job.id}`}
-                        className="text-xs text-[var(--faint)]"
-                        title={EMPLOYMENT_STABILITY_SCALE_LABEL}
-                      >
-                        Employment
-                      </label>
-                      <EmploymentStabilitySelect
-                        id={`employment-stability-${job.id}`}
-                        value={job.employmentStability}
-                        compact
-                        onChange={(employmentStability) =>
-                          void jobActions.current.handleSetEmploymentStability(job.id, employmentStability)
-                        }
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        void jobActions.current.handleToggleArchive(job.id, job.status);
-                      }}
-                      className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--accent)] transition-colors"
-                      title={job.status === "archived" ? "Restore to active" : "Archive role"}
-                    >
-                      <ArchiveIcon size={16} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        jobActions.current.requestDeleteJob({ id: job.id, title: job.title, companyName });
-                      }}
-                      className="rounded-lg p-1.5 text-[var(--muted)] hover:bg-[var(--danger-soft)] hover:text-[var(--danger)] transition-colors"
-                      title="Delete role"
-                    >
-                      <TrashIcon size={16} />
-                    </button>
-                    <FavoriteButton
-                      isFavorite={job.isFavorite}
-                      onToggle={() => jobActions.current.handleToggleFavorite(job.id)}
-                      disabled={togglingFavId === job.id}
-                    />
-                    <p className="text-xs text-[var(--faint)] ml-1">
-                      Updated{" "}
-                      {formatDistanceToNow(new Date(job.updatedAt), { addSuffix: true })}
-                    </p>
-                  </div>
-                </div>
-              </Link>
-              {isArchivedFilter ? (
-                <input
-                  type="checkbox"
-                  checked={selected}
-                  disabled={selectionDisabled}
-                  onChange={() => jobActions.current.toggleJobSelection(job.id)}
-                  aria-label={`Select ${job.title} at ${companyName}`}
-                  className="archived-selection-checkbox absolute left-5 top-6 z-10 h-4 w-4 cursor-pointer accent-[var(--accent)] disabled:cursor-wait"
-                />
-              ) : null}
-            </li>
-          );
-        })}
+        {jobs.map((item) => (
+          <JobListRow
+            key={item.job.id}
+            item={item}
+            isArchivedFilter={isArchivedFilter}
+            selected={selectedJobIds.has(item.job.id)}
+            selectionDisabled={selectionDisabled}
+            togglingFavorite={togglingFavId === item.job.id}
+            statusPending={statusChanges[item.job.id]?.pending ?? false}
+            statusError={statusChanges[item.job.id]?.error}
+            jobActions={jobActions}
+          />
+        ))}
       </ul>
     )
   );

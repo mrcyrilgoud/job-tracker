@@ -28,7 +28,7 @@ const CSV_RECOVERY_ARGS: &str = "watches prune --refresh-csv-only";
 const VACUUM_RECOVERY_ARGS: &str = "watches prune --vacuum-only --yes";
 const CSV_DIRTY_CODE: &str = "watch_prune_csv_dirty";
 
-const SUPPORTED_SCHEMA_VERSIONS: [i64; 2] = [1, 2];
+const SUPPORTED_SCHEMA_VERSIONS: [i64; 3] = [1, 2, 3];
 
 /// Filters shared by the read-only preview and by later revalidation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -186,7 +186,7 @@ pub fn open_watch_prune_preview(paths: &DataPaths) -> AppResult<Connection> {
     let version = schema_version(&conn)?;
     if !SUPPORTED_SCHEMA_VERSIONS.contains(&version) {
         return Err(AppError::from(format!(
-            "Database schema version {version} is not supported by jt watches prune (this build previews versions 1 and 2). Use a compatible build or upgrade the database separately."
+            "Database schema version {version} is not supported by jt watches prune (this build previews versions 1, 2, and 3). Use a compatible build or upgrade the database separately."
         )));
     }
     Ok(conn)
@@ -222,10 +222,10 @@ pub fn select_watch_prune_rows(
     let version = schema_version(conn)?;
     let edit_tracked_sql = match version {
         1 => "0",
-        2 => "j.watch_prune_edit_tracked",
+        2 | 3 => "j.watch_prune_edit_tracked",
         other => {
             return Err(AppError::from(format!(
-                "Database schema version {other} is not supported by jt watches prune (this build previews versions 1 and 2). Use a compatible build or upgrade the database separately."
+                "Database schema version {other} is not supported by jt watches prune (this build previews versions 1, 2, and 3). Use a compatible build or upgrade the database separately."
             )));
         }
     };

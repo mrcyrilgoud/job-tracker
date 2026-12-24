@@ -89,6 +89,27 @@ function writeSortToParams(params: URLSearchParams, spec: JobListSort, appliedTa
   }
 }
 
+const ARCHIVED_STATUSES: readonly JobStatus[] = ["archived", "rejected", "withdrawn", "closed"];
+
+function statusMatchesCurrentFilters(
+  nextStatus: JobStatus,
+  filters: {
+    status: string | undefined;
+    activeStatuses: JobStatus[];
+    isArchivedFilter: boolean;
+    isFavoriteFilter: boolean;
+  },
+): boolean {
+  if (filters.status && nextStatus !== filters.status) return false;
+  if (filters.activeStatuses.length > 0 && !filters.activeStatuses.includes(nextStatus)) return false;
+  const nextIsArchived = ARCHIVED_STATUSES.includes(nextStatus);
+  if (filters.isArchivedFilter) return nextIsArchived;
+  if (!filters.status && filters.activeStatuses.length === 0 && !filters.isFavoriteFilter) {
+    return !nextIsArchived;
+  }
+  return true;
+}
+
 export function JobsPage() {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -460,6 +481,17 @@ export function JobsPage() {
     }
   }, [reportRefreshFailed]);
 
+  const refreshDashboard = useCallback(async () => {
+    try {
+      const dashboardResult = await api.getJobsDashboard();
+      setCounts(dashboardResult.counts);
+      setActivity(dashboardResult.weeklyActivity);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Failed to load jobs";
+      reportRefreshFailed(message);
+    }
+  }, [reportRefreshFailed]);
+
   const load = useCallback(async (opts?: { quiet?: boolean }) => {
     const query = currentQuery.current;
     query.loadJobs(query.appliedSearch, opts?.quiet ?? false, true);
@@ -681,30 +713,42 @@ export function JobsPage() {
     try {
       const res = await api.updateJob(jobId, { status: nextStatus });
       if (statusRequestByJobRef.current.get(jobId) !== requestId) return;
-      setJobs((prev) =>
-        prev.map((item) =>
-          item.job.id === jobId
-            ? {
-                ...item,
-                job: {
-                  ...item.job,
-                  status: res.detail.job.status,
-                  appliedAt: res.detail.job.appliedAt,
-                  updatedAt: res.detail.job.updatedAt,
-                },
-              }
-            : item,
-        ),
-      );
-      statusOverridesRef.current.set(jobId, { requestId, status: res.detail.job.status });
+      const persistedStatus = res.detail.job.status;
+      const keepInList = statusMatchesCurrentFilters(persistedStatus, {
+        status,
+        activeStatuses,
+        isArchivedFilter,
+        isFavoriteFilter,
+      });
+      if (keepInList) {
+        setJobs((prev) =>
+          prev.map((item) =>
+            item.job.id === jobId
+              ? {
+                  ...item,
+                  job: {
+                    ...item.job,
+                    status: persistedStatus,
+                    appliedAt: res.detail.job.appliedAt,
+                    updatedAt: res.detail.job.updatedAt,
+                  },
+                }
+              : item,
+          ),
+        );
+      } else {
+        setJobs((prev) => prev.filter((item) => item.job.id !== jobId));
+        setTotalCount((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+      }
+      statusOverridesRef.current.delete(jobId);
       setStatusMutations((current) => {
         const next = { ...current };
         delete next[jobId];
         return next;
       });
       statusRequestByJobRef.current.delete(jobId);
-      setStatusAnnouncement(`Moved ${currentItem.job.title} to ${jobStatusPresentation(res.detail.job.status).label}.`);
-      await load({ quiet: true });
+      setStatusAnnouncement(`Moved ${currentItem.job.title} to ${jobStatusPresentation(persistedStatus).label}.`);
+      await refreshDashboard();
     } catch (err) {
       if (statusRequestByJobRef.current.get(jobId) !== requestId) return;
       const message = err instanceof Error ? err.message : "Failed to update job status";
@@ -729,12 +773,37 @@ export function JobsPage() {
 
   async function handleToggleArchive(jobId: string, currentStatus: JobStatus) {
     try {
-      if (currentStatus === "archived") {
-        await api.unarchiveJob(jobId);
+      const res = currentStatus === "archived"
+        ? await api.unarchiveJob(jobId)
+        : await api.archiveJob(jobId);
+      const nextStatus = res.detail.job.status;
+      const keepInList = statusMatchesCurrentFilters(nextStatus, {
+        status,
+        activeStatuses,
+        isArchivedFilter,
+        isFavoriteFilter,
+      });
+      if (keepInList) {
+        setJobs((prev) =>
+          prev.map((item) =>
+            item.job.id === jobId
+              ? {
+                  ...item,
+                  job: {
+                    ...item.job,
+                    status: nextStatus,
+                    appliedAt: res.detail.job.appliedAt,
+                    updatedAt: res.detail.job.updatedAt,
+                  },
+                }
+              : item,
+          ),
+        );
       } else {
-        await api.archiveJob(jobId);
+        setJobs((prev) => prev.filter((item) => item.job.id !== jobId));
+        setTotalCount((prev) => (prev === null ? null : Math.max(0, prev - 1)));
       }
-      await load({ quiet: true });
+      await refreshDashboard();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update archive status");
     }
@@ -833,8 +902,13 @@ export function JobsPage() {
       const deletedIds = new Set(confirmation.ids);
       setJobs((prev) => prev.filter((item) => !deletedIds.has(item.job.id)));
       setDeleteConfirmation(null);
-      if (confirmation.isBulk) setSelectedJobIds(new Set());
-      await load({ quiet: true });
+      if (confirmation.isBulk) {
+        setSelectedJobIds(new Set());
+        await load({ quiet: true });
+      } else {
+        setTotalCount((prev) => (prev === null ? null : Math.max(0, prev - 1)));
+        await refreshDashboard();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete selected postings");
     } finally {

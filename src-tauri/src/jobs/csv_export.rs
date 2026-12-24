@@ -177,6 +177,10 @@ pub(crate) fn open_csv_command_conn(db_path: &std::path::Path) -> AppResult<Conn
     let conn = Connection::open(db_path).map_err(|e| AppError::from(e.to_string()))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| AppError::from(e.to_string()))?;
+    conn.pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| AppError::from(e.to_string()))?;
+    conn.pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|e| AppError::from(e.to_string()))?;
     conn.pragma_update(None, "busy_timeout", 5000i32)
         .map_err(|e| AppError::from(e.to_string()))?;
     conn.pragma_update(None, "foreign_keys", true)
@@ -252,6 +256,13 @@ mod tests {
             .unwrap()
             .replace("Keep role", "Pending CSV title");
         std::fs::write(&paths.jobs_csv_path, &edited).unwrap();
+        // Ensure the mtime differs from last_export_at even on coarse-granularity filesystems.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths.jobs_csv_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
         delete_job(&conn, &remove.id).unwrap();
         export_with_own_connection(&paths.db_path, &paths.jobs_csv_path).unwrap();
         assert_eq!(
