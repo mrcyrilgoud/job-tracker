@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{map_sqlite, AppError, AppResult};
 use crate::jobs::service::{
-    add_job_event, create_job_from_url, get_job_by_id, job_cols, map_job, update_job,
+    add_job_event, create_job_from_url, get_job_by_id, job_cols, map_job, update_job_row,
     watch_prune_blocks_url, UpdateJobInput, JOB_COL_COUNT,
 };
 use crate::models::{is_job_status, Job};
@@ -179,46 +179,37 @@ pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
-    let chars: Vec<char> = text.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let char = chars[i];
-        let next = chars.get(i + 1).copied();
+    let mut chars = text.chars().peekable();
+    while let Some(char) = chars.next() {
         if in_quotes {
-            if char == '"' && next == Some('"') {
+            if char == '"' && chars.peek() == Some(&'"') {
+                chars.next();
                 field.push('"');
-                i += 2;
                 continue;
             } else if char == '"' {
                 in_quotes = false;
             } else {
                 field.push(char);
             }
-            i += 1;
             continue;
         }
         if char == '"' {
             in_quotes = true;
-            i += 1;
             continue;
         }
         if char == ',' {
             row.push(std::mem::take(&mut field));
-            i += 1;
             continue;
         }
         if char == '\n' {
             row.push(std::mem::take(&mut field));
             rows.push(std::mem::take(&mut row));
-            i += 1;
             continue;
         }
         if char == '\r' {
-            i += 1;
             continue;
         }
         field.push(char);
-        i += 1;
     }
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
@@ -266,6 +257,20 @@ fn write_sync_state(state: &SyncState) -> AppResult<()> {
     }
     fs::rename(&temp_path, &sync_path)?;
     Ok(())
+}
+
+fn count_exportable_jobs(conn: &Connection) -> AppResult<usize> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*)
+             FROM jobs j INNER JOIN companies c ON j.company_id = c.id
+             WHERE j.is_new_from_watch = 0
+               AND (j.watch_disposition IS NULL OR j.watch_disposition != 'dismissed')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite)?;
+    Ok(usize::try_from(count).unwrap_or(0))
 }
 
 fn load_job_rows(conn: &Connection) -> AppResult<Vec<(Job, String)>> {
@@ -947,9 +952,10 @@ fn import_jobs_csv_inner(
         });
     }
 
-    // Serialize the background tombstone check and the corresponding insert
-    // with prune. Explicit import keeps its existing per-row behavior.
-    let tx = background
+    // Serialize writes in a single immediate transaction (for background merges
+    // this also serializes the tombstone check and insert with prune). Per-row
+    // savepoints keep row-level errors isolated so remaining rows still import.
+    let tx = (!dry_run || background)
         .then(|| Transaction::new_unchecked(&conn, TransactionBehavior::Immediate))
         .transpose()?;
     if background {
@@ -969,6 +975,10 @@ fn import_jobs_csv_inner(
     }
     let score_plans = plan_score_cells(&conn, &sync, &csv_rows, &mode, &mut result)?;
     for row in &csv_rows {
+        if !dry_run {
+            conn.execute_batch("SAVEPOINT csv_row")
+                .map_err(map_sqlite)?;
+        }
         match process_row(
             &conn,
             &sync,
@@ -981,8 +991,17 @@ fn import_jobs_csv_inner(
             score_plans.get(&row.key),
             background,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                if !dry_run {
+                    conn.execute_batch("RELEASE SAVEPOINT csv_row")
+                        .map_err(map_sqlite)?;
+                }
+            }
             Err(e) => {
+                if !dry_run {
+                    let _ = conn
+                        .execute_batch("ROLLBACK TO SAVEPOINT csv_row; RELEASE SAVEPOINT csv_row");
+                }
                 result.summary.skipped += 1;
                 result.errors.push(serde_json::json!({
                     "row": row.row_number,
@@ -992,9 +1011,20 @@ fn import_jobs_csv_inner(
         }
     }
 
-    for job_id in sync.rows.keys() {
-        if !seen_job_ids.contains(job_id) && get_job_by_id(&conn, job_id)?.is_some() {
-            result.summary.missing_from_csv += 1;
+    if !sync.rows.is_empty() {
+        let mut exists_stmt = conn
+            .prepare_cached("SELECT 1 FROM jobs WHERE id = ?1")
+            .map_err(map_sqlite)?;
+        for job_id in sync.rows.keys() {
+            if !seen_job_ids.contains(job_id)
+                && exists_stmt
+                    .query_row(params![job_id], |r| r.get::<_, i64>(0))
+                    .optional()
+                    .map_err(map_sqlite)?
+                    .is_some()
+            {
+                result.summary.missing_from_csv += 1;
+            }
         }
     }
 
@@ -1103,7 +1133,7 @@ fn process_row(
                 if score_is_apply("employmentStability") {
                     updates.employment_stability = Some(csv_fields.employment_stability);
                 }
-                update_job(conn, &created.0.id, updates)?;
+                update_job_row(conn, &created.0.id, updates)?;
             }
             seen_job_ids.insert(created.0.id.clone());
             result.changes.push(serde_json::json!({
@@ -1274,7 +1304,7 @@ fn process_row(
             if apply_fields.iter().any(|f| f == "employmentStability") {
                 updates.employment_stability = Some(csv_fields.employment_stability);
             }
-            update_job(conn, &existing.id, updates)?;
+            update_job_row(conn, &existing.id, updates)?;
         }
         result.summary.updated += 1;
         result.changes.push(serde_json::json!({
@@ -1335,7 +1365,7 @@ pub fn sync_jobs_csv_with_disk(
             exported_at: read_sync_state(csv_path)
                 .last_export_at
                 .unwrap_or_else(now_iso),
-            row_count: load_job_rows(&conn)?.len(),
+            row_count: count_exportable_jobs(&conn)?,
         };
         return Ok((Some(imported), exported));
     }
@@ -1352,7 +1382,9 @@ mod tests {
         FilterCriteria, LocationCriteria, MatchMode, RemoteMode, TitleCriteria,
     };
     use crate::filtering::resolver::set_global_criteria;
-    use crate::jobs::service::{archive_job, create_job_from_url, delete_job, unarchive_job};
+    use crate::jobs::service::{
+        archive_job, create_job_from_url, delete_job, unarchive_job, update_job,
+    };
     use tempfile::tempdir;
 
     fn test_connection() -> Connection {

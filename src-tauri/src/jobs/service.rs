@@ -1840,14 +1840,23 @@ pub fn update_job(
     job_id: &str,
     updates: UpdateJobInput,
 ) -> AppResult<JobDetail> {
+    update_job_row(conn, job_id, updates)?;
+    get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found after update"))
+}
+
+pub(crate) fn update_job_row(
+    conn: &Connection,
+    job_id: &str,
+    updates: UpdateJobInput,
+) -> AppResult<()> {
     conn.execute_batch("SAVEPOINT job_update")
         .map_err(map_sqlite)?;
-    let result = update_job_inner(conn, job_id, updates);
+    let result = update_job_row_inner(conn, job_id, updates);
     match result {
-        Ok(detail) => {
+        Ok(()) => {
             conn.execute_batch("RELEASE job_update")
                 .map_err(map_sqlite)?;
-            Ok(detail)
+            Ok(())
         }
         Err(error) => {
             let _ = conn.execute_batch("ROLLBACK TO job_update; RELEASE job_update");
@@ -1866,13 +1875,13 @@ fn pending_or_dismissed_discovery(disposition: Option<&str>) -> bool {
     matches!(disposition, Some("new") | Some("dismissed"))
 }
 
-fn update_job_inner(
+fn update_job_row_inner(
     conn: &Connection,
     job_id: &str,
     updates: UpdateJobInput,
-) -> AppResult<JobDetail> {
+) -> AppResult<()> {
     if !job_update_would_change(conn, job_id, &updates)? {
-        return get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"));
+        return Ok(());
     }
     let existing = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     // Validate score values before resolving a destination company. This keeps
@@ -2150,7 +2159,7 @@ fn update_job_inner(
         .map_err(map_sqlite)?;
     }
 
-    get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found after update"))
+    Ok(())
 }
 
 /// Permanently delete a job and its associated events and attachments from SQLite.
@@ -2218,6 +2227,15 @@ pub fn unarchive_job(
     job_id: &str,
     target_status: Option<&str>,
 ) -> AppResult<JobDetail> {
+    unarchive_job_row(conn, job_id, target_status)?;
+    get_job_detail(conn, job_id)?.ok_or_else(|| AppError::from("Job not found after update"))
+}
+
+fn unarchive_job_row(
+    conn: &Connection,
+    job_id: &str,
+    target_status: Option<&str>,
+) -> AppResult<()> {
     let existing = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     let next_status = target_status
         .filter(|s| is_job_status(s) && *s != "archived")
@@ -2228,7 +2246,7 @@ pub fn unarchive_job(
                 "wishlist"
             }
         });
-    update_job(
+    update_job_row(
         conn,
         job_id,
         UpdateJobInput {
@@ -2245,7 +2263,7 @@ pub fn unarchive_jobs(conn: &Connection, job_ids: &[String]) -> AppResult<usize>
     let mut restored = 0;
     for job_id in job_ids {
         if seen.insert(job_id.as_str()) {
-            unarchive_job(conn, job_id, None)?;
+            unarchive_job_row(conn, job_id, None)?;
             restored += 1;
         }
     }
