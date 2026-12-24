@@ -1,10 +1,10 @@
-# Job hunt tooling proposals (free / reasonable build)
+# Job Tracker tooling proposals (free / reasonable build)
 
 **Status:** draft for review
 **Date:** 2026-09-29
-**Context:** Ideas from New job career bot based on Cyril’s passive hunt workflow (Job Tracker + `jt`, a16z Jobs, Lenny’s/TrueUp digests, Ashby/Greenhouse live-vet, Friday routine). Goal: improve hunt quality/speed with tools that can be built or incorporated for free (or near-free).
+**Context:** Feature ideas for Job Tracker and `jt`, covering job digests, live checks of Ashby/Greenhouse postings, and application prep. Goal: improve search quality and speed with tools that can be built or incorporated for free (or near-free).
 
-**Suggested first build:** `jt vet-url` + safe archive close — unblocks every Friday hunt and cleanup pass.
+**Suggested first build:** `jt vet-url` + safe archive close — supports every search and cleanup pass.
 
 ---
 
@@ -16,7 +16,7 @@ Given Ashby / Greenhouse / Lever URLs, return:
 - title, location, posted compensation
 - Ashby `isListed` (or GH board presence)
 
-We already scrape boards by hand during hunts; one CLI command would cut a large share of hunt time and reduce “already tracked” / SPA-shell confusion.
+Checking boards by hand is slow; one CLI command would cut a large share of search time and reduce “already tracked” / SPA-shell confusion.
 
 ### 2. Safe close = archive by default
 Document and/or fix the quirk where `jt update --status closed` hard-deletes rows in the current CLI build. Add something like:
@@ -25,16 +25,16 @@ Document and/or fix the quirk where `jt update --status closed` hard-deletes row
 jt close <id> --reason "…"
 ```
 
-Behavior: always `--archive`, append a dated note, then sync CSV. Matches how cleanups are already done safely.
+Behavior: always `--archive`, append a dated note, then sync CSV.
 
 ### 3. Comp parser on wishlist
 Pull posted bands from Ashby/Greenhouse into `comp_min` / `comp_max` (or equivalent). Enable filters such as:
 
 ```bash
-jt list --max-comp 130000
+jt list --max-comp <amount>
 ```
 
-Directly supports cleanup passes (“close under $130k”) without manual note scraping.
+Directly supports cleanup passes by compensation without manual note scraping.
 
 ### 4. Ghost-job heuristics flag
 Signals (non-exhaustive):
@@ -43,32 +43,32 @@ Signals (non-exhaustive):
 - SPA shell title “Jobs” with no JD body
 - soft-close copy without a hard “closed” state
 
-Set `posting_state=suspect` (or similar) **without** auto-closing — operator reviews, same as the Deeptrace ghost flow.
+Set `posting_state=suspect` (or similar) **without** auto-closing — operator reviews.
 
 ### 5. Company risk notes join
-Optional link from company → risk tier in `company-risk-notes-YYYY-MM-DD.xlsx` (Desktop Job Tracker app folder) so digests can surface “Notable = MEDIUM watch” next to wishlist roles.
+Optional link from company → risk tier in a user-supplied spreadsheet so digests can surface the tier next to wishlist roles.
 
 ---
 
 ## Free sources / connectors (use or wire — don’t buy)
 
-### 6. Lenny’s / TrueUp full list without login wall
-Browser playbook: open the digest link while signed into personal Gmail, export the job table to CSV for de-dupe against Job Tracker. Biggest recurring Friday gap (teaser strip only; Jerry skip still applies).
+### 6. Full job lists from email digests
+Browser playbook: open the digest link while signed in, export the job table to CSV for de-dupe against Job Tracker. Digest emails often show only a teaser of the full list.
 
-### 7. a16z Jobs archive watcher
-Cron/routine that diffs `https://a16zjobs.substack.com/` archive titles since the last Friday hunt. Manual today.
+### 7. Job newsletter archive watcher
+Cron/routine that diffs a newsletter’s archive titles since the last run.
 
 ### 8. SEC Form D + Crunchbase-lite
-Free EDGAR Form D pull for “months since last raise” on MEDIUM-risk names (used for Aerdos). Small script; no paid PitchBook.
+Free EDGAR Form D pull for “months since last raise” on MEDIUM-risk names. Small script; no paid PitchBook.
 
 ### 9. Greenhouse / Ashby board watch diffs
 Watches already exist. Expose triage such as:
 
 ```bash
-jt watches triage --since 7d --fit-keywords "data,LLM,ML,infra"
+jt watches triage --since 7d --fit-keywords "<keyword>,<keyword>"
 ```
 
-Avoids manually dismissing Thinking Machines policy/legal/HR noise while keeping stretch eng fits.
+Avoids manually dismissing unrelated roles from large boards while keeping possible fits.
 
 ---
 
@@ -76,14 +76,14 @@ Avoids manually dismissing Thinking Machines policy/legal/HR noise while keeping
 
 ### 10. Apply-packet generator from template
 Given a wishlist id:
-1. Copy Jul22 CV into `apply-packets/<Co>-<Role>-<date>/` (never mutate the original Jul22 CV).
+1. Copy the base CV into `apply-packets/<Co>-<Role>-<date>/` (never mutate the original).
 2. Draft bullet diffs for **approval only** before any new version is written.
 3. Pull JD text into `jd.md`.
 
-Matches Cyril’s resume preferences (minimal edits, show proposed edits first).
+Keep edits minimal and show proposed edits first.
 
 ### 11. Gmail application-receipt matcher
-Search personal Gmail for application confirmations and suggest flipping wishlist → applied. Gmail connector already available to the career bot.
+Search a connected Gmail account for application confirmations and suggest flipping wishlist → applied.
 
 ---
 
@@ -93,7 +93,7 @@ Search personal Gmail for application confirmations and suggest flipping wishlis
 For non-Ashby employers (e.g. Apple jobs API) with clearer open/closed than HTML string guessing.
 
 ### 13. Duplicate-company merger
-Merge duplicate company rows (e.g. old “Thinking Machine Labs” vs “Thinking Machines Lab”) in `jt` / app.
+Merge duplicate company rows (e.g. “Example Lab” vs “Example Labs”) in `jt` / app.
 
 ### 14. Weekly risk refresh script
 Re-run Form D + news queries only for MEDIUM/HIGH rows in the risk spreadsheet.
@@ -112,10 +112,9 @@ Re-run Form D + news queries only for MEDIUM/HIGH rows in the risk spreadsheet.
 
 ## Workflow constraints these tools must respect
 
-- Never auto-favorite / pin jobs (Cyril favorites manually).
+- Never auto-favorite / pin jobs (favorites are set manually).
 - Live-vet canonical ATS URLs before recommending.
-- Comp filters: surface roles likely **>$150k**; relocate-elsewhere only if **≥$175k**. Cleanup passes may use a lower explicit threshold (e.g. $130k) when Cyril asks.
-- Priority themes: AI/LLM → data eng → combo; DS tracks OK; **always skip Jerry**.
+- Comp thresholds, priority themes, and company exclusions are user settings. Keep them out of the repository.
 - Keep Job Tracker app and CSV mirror in sync (`jt sync`).
 - Digests: workflow log → new vetted keepers → still-open wishlist.
 
@@ -126,5 +125,5 @@ Re-run Form D + news queries only for MEDIUM/HIGH rows in the risk spreadsheet.
 - [ ] Agree on first build: `jt vet-url` + `jt close --reason`?
 - [ ] Comp fields schema (`comp_min` / `comp_max` / currency / source)?
 - [ ] Ghost flag UX: badge in app vs CLI-only?
-- [ ] Lenny export: browser playbook skill vs in-app helper?
+- [ ] Digest export: browser playbook skill vs in-app helper?
 - [ ] Any of 10–14 to schedule after the first build?
