@@ -1333,7 +1333,9 @@ where
         match store::try_mark_posting_active(&self.conn, &self.run_id, &job_id, &at) {
             Ok(true) => {}
             Ok(false) => {
-                let _ = self.conn.execute_batch("RELEASE SAVEPOINT dispatch_posting");
+                let _ = self
+                    .conn
+                    .execute_batch("RELEASE SAVEPOINT dispatch_posting");
                 return DispatchOutcome::CancelObserved;
             }
             Err(err) => {
@@ -1368,7 +1370,9 @@ where
         };
 
         if self.run_failure.is_some() {
-            let _ = self.conn.execute_batch("RELEASE SAVEPOINT dispatch_posting");
+            let _ = self
+                .conn
+                .execute_batch("RELEASE SAVEPOINT dispatch_posting");
             drop(permit);
             return DispatchOutcome::Skipped;
         }
@@ -1379,14 +1383,18 @@ where
             PostingStatus::Active,
             TransitionDetail::started(at.clone()),
         ) {
-            let _ = self.conn.execute_batch("RELEASE SAVEPOINT dispatch_posting");
+            let _ = self
+                .conn
+                .execute_batch("RELEASE SAVEPOINT dispatch_posting");
             log::warn!("[runs] ledger active transition failed for {job_id}: {err}");
             self.fail_run(&format!(
                 "run ledger disagreed while starting posting {job_id}: {err}"
             ));
         }
         self.publish_event(run_transition, std::slice::from_ref(&job_id), None);
-        let _ = self.conn.execute_batch("RELEASE SAVEPOINT dispatch_posting");
+        let _ = self
+            .conn
+            .execute_batch("RELEASE SAVEPOINT dispatch_posting");
 
         // Build and spawn the DB-free worker.
         let Some(input) = self.input_for(&job_id).cloned() else {

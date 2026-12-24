@@ -967,7 +967,7 @@ fn version_2_preview_uses_the_edit_tracking_column() {
     let dir = tempfile::tempdir().unwrap();
     let paths = version_2_with_candidate(dir.path());
     let before = snap(&paths);
-    assert_eq!(before.version, 2);
+    assert_eq!(before.version, crate::db::SCHEMA_VERSION);
     assert!(before.has_edit_column);
 
     let conn = open_watch_prune_preview(&paths).unwrap();
@@ -1209,7 +1209,7 @@ fn dry_run_and_refusal_write_nothing_and_no_backup_deletes() {
     )
     .unwrap();
     let after_yes = snap(&paths);
-    assert_eq!(after_yes.version, 2);
+    assert_eq!(after_yes.version, crate::db::SCHEMA_VERSION);
     assert_eq!(after_yes.jobs, vec!["legacy".to_string()]);
     assert_eq!(after_yes.reported, vec![("co".to_string(), 0)]);
     assert!(!paths.data_dir.join("backups").exists());
@@ -1279,7 +1279,7 @@ fn zero_candidates_succeed_without_yes_or_a_writer() {
     )
     .unwrap();
     assert_eq!(snap(&empty).bytes, before_empty.bytes);
-    assert_eq!(snap(&empty).version, 2);
+    assert_eq!(snap(&empty).version, crate::db::SCHEMA_VERSION);
 }
 
 #[test]
@@ -1334,7 +1334,7 @@ fn version_1_confirmed_include_legacy_migrates_then_deletes() {
         .iter()
         .any(|row| row.id == "legacy-noted" && row.disposition == "dismissed"));
     let after = snap(&paths);
-    assert_eq!(after.version, 2);
+    assert_eq!(after.version, crate::db::SCHEMA_VERSION);
     assert!(after.has_edit_column);
     assert!(after.has_tombstones);
     assert_eq!(after.jobs, vec!["legacy-noted".to_string()]);
@@ -2296,7 +2296,7 @@ async fn run_cli_preserves_list_dispatch_and_version_1_preview() {
     let bare =
         Cli::try_parse_from(["job-tracker", "--data-dir", data, "--quiet", "watches"]).unwrap();
     assert_eq!(crate::cli::run_cli(bare).await.unwrap(), 0);
-    assert_eq!(snap(&paths).version, 2);
+    assert_eq!(snap(&paths).version, crate::db::SCHEMA_VERSION);
 
     let v1_dir = tempfile::tempdir().unwrap();
     let v1 = version_1_fixture(v1_dir.path());

@@ -1875,11 +1875,7 @@ fn pending_or_dismissed_discovery(disposition: Option<&str>) -> bool {
     matches!(disposition, Some("new") | Some("dismissed"))
 }
 
-fn update_job_row_inner(
-    conn: &Connection,
-    job_id: &str,
-    updates: UpdateJobInput,
-) -> AppResult<()> {
+fn update_job_row_inner(conn: &Connection, job_id: &str, updates: UpdateJobInput) -> AppResult<()> {
     if !job_update_would_change(conn, job_id, &updates)? {
         return Ok(());
     }

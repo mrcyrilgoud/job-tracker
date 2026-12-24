@@ -256,6 +256,13 @@ mod tests {
             .unwrap()
             .replace("Keep role", "Pending CSV title");
         std::fs::write(&paths.jobs_csv_path, &edited).unwrap();
+        // Ensure the mtime differs from last_export_at even on coarse-granularity filesystems.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&paths.jobs_csv_path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
         delete_job(&conn, &remove.id).unwrap();
         export_with_own_connection(&paths.db_path, &paths.jobs_csv_path).unwrap();
         assert_eq!(

@@ -186,7 +186,7 @@ pub fn open_watch_prune_preview(paths: &DataPaths) -> AppResult<Connection> {
     let version = schema_version(&conn)?;
     if !SUPPORTED_SCHEMA_VERSIONS.contains(&version) {
         return Err(AppError::from(format!(
-            "Database schema version {version} is not supported by jt watches prune (this build previews versions 1 and 2). Use a compatible build or upgrade the database separately."
+            "Database schema version {version} is not supported by jt watches prune (this build previews versions 1, 2, and 3). Use a compatible build or upgrade the database separately."
         )));
     }
     Ok(conn)
@@ -222,10 +222,10 @@ pub fn select_watch_prune_rows(
     let version = schema_version(conn)?;
     let edit_tracked_sql = match version {
         1 => "0",
-        2 => "j.watch_prune_edit_tracked",
+        2 | 3 => "j.watch_prune_edit_tracked",
         other => {
             return Err(AppError::from(format!(
-                "Database schema version {other} is not supported by jt watches prune (this build previews versions 1 and 2). Use a compatible build or upgrade the database separately."
+                "Database schema version {other} is not supported by jt watches prune (this build previews versions 1, 2, and 3). Use a compatible build or upgrade the database separately."
             )));
         }
     };

@@ -94,7 +94,7 @@ const ARCHIVED_STATUSES: readonly JobStatus[] = ["archived", "rejected", "withdr
 function statusMatchesCurrentFilters(
   nextStatus: JobStatus,
   filters: {
-    status: JobStatus | undefined;
+    status: string | undefined;
     activeStatuses: JobStatus[];
     isArchivedFilter: boolean;
     isFavoriteFilter: boolean;

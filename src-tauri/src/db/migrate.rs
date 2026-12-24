@@ -411,7 +411,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
 
     if table_columns.iter().any(|name| name == "applied_at") {
         conn.execute(
-            "CREATE INDEX IF NOT EXISTS jobs_applied_cursor_idx ON jobs(status, is_new_from_watch, applied_at DESC, id ASC)",
+            "CREATE INDEX IF NOT EXISTS jobs_applied_cursor_idx ON jobs(status, is_new_from_watch, (applied_at IS NULL) ASC, applied_at DESC, id ASC)",
             [],
         )?;
     }
@@ -1882,7 +1882,7 @@ mod task_14_tests {
         let applied_plan = explain(
             "SELECT j.id FROM jobs j INNER JOIN companies c ON j.company_id = c.id
              WHERE j.status = 'applied' AND j.is_new_from_watch = 0
-             ORDER BY j.applied_at DESC, j.created_at DESC, j.id ASC LIMIT 101",
+             ORDER BY (j.applied_at IS NULL) ASC, j.applied_at DESC, j.id ASC LIMIT 101",
         )
         .join(" | ");
         assert!(
