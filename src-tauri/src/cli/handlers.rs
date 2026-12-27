@@ -399,14 +399,11 @@ fn emit_single_update_json(detail: &JobDetail) {
     print_json(detail);
 }
 
-pub(crate) fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) {
+pub(crate) fn sync_csv_after_mutation(conn: &Connection, paths: &DataPaths) -> AppResult<()> {
     #[cfg(test)]
     CSV_SYNC_COUNT.with(|count| count.set(count.get() + 1));
-    if let Ok(csv_path) = active_csv_path(conn, &paths.jobs_csv_path) {
-        if let Err(e) = refresh_csv_mirror(conn, &csv_path) {
-            log::warn!("CSV export after CLI mutation failed: {e}");
-        }
-    }
+    let csv_path = active_csv_path(conn, &paths.jobs_csv_path)?;
+    refresh_csv_mirror(conn, &csv_path)
 }
 
 /// Plan or apply a validated JSON score file. File parsing happens in
@@ -779,7 +776,7 @@ pub async fn handle_add(
         job.is_favorite = true;
     }
 
-    sync_csv_after_mutation(conn, paths);
+    sync_csv_after_mutation(conn, paths)?;
 
     if json {
         let out = json!({
@@ -1499,7 +1496,7 @@ fn run_batch(
             // One CSV refresh after commit, and only when a row was written.
             // Not inside the row loop, not after a full rollback, not on dry-run.
             if changed {
-                sync_csv_after_mutation(conn, paths);
+                sync_csv_after_mutation(conn, paths)?;
             }
             emit_batch(
                 BatchSummary {
@@ -1964,7 +1961,7 @@ pub fn handle_update(
             let detail = archive_job(conn, &job_id)?;
             transaction.commit()?;
             if conn.total_changes() > changes_before {
-                sync_csv_after_mutation(conn, paths);
+                sync_csv_after_mutation(conn, paths)?;
             }
             if json {
                 emit_single_update_json(&detail);
@@ -1977,7 +1974,7 @@ pub fn handle_update(
             let detail = unarchive_job(conn, &job_id, None)?;
             transaction.commit()?;
             if conn.total_changes() > changes_before {
-                sync_csv_after_mutation(conn, paths);
+                sync_csv_after_mutation(conn, paths)?;
             }
             if json {
                 emit_single_update_json(&detail);
@@ -1990,7 +1987,7 @@ pub fn handle_update(
             let updated = update_job(conn, &job_id, input)?;
             transaction.commit()?;
             if conn.total_changes() > changes_before {
-                sync_csv_after_mutation(conn, paths);
+                sync_csv_after_mutation(conn, paths)?;
             }
             if json {
                 emit_single_update_json(&updated);
@@ -2168,7 +2165,7 @@ pub fn handle_delete(
         return Err(map_sqlite(err));
     }
 
-    sync_csv_after_mutation(conn, paths);
+    sync_csv_after_mutation(conn, paths)?;
 
     if json {
         print_raw_json(&json!({
@@ -2230,7 +2227,7 @@ pub fn handle_note(
         },
     )?;
 
-    sync_csv_after_mutation(conn, paths);
+    sync_csv_after_mutation(conn, paths)?;
 
     if json {
         print_json(&event);
@@ -2337,7 +2334,7 @@ pub fn handle_description(
                 ..Default::default()
             },
         )?;
-        sync_csv_after_mutation(conn, paths);
+        sync_csv_after_mutation(conn, paths)?;
 
         if json {
             print_json(&updated);
@@ -2388,7 +2385,7 @@ pub fn handle_description(
         },
     )?;
 
-    sync_csv_after_mutation(conn, paths);
+    sync_csv_after_mutation(conn, paths)?;
 
     if json {
         print_json(&updated);
@@ -2602,7 +2599,7 @@ pub async fn handle_watches(
         Some(WatchCommands::Save(args)) => {
             let job_id = resolve_target_job_id(conn, &args.target)?;
             let saved = save_open_watch_job(conn, &job_id)?;
-            sync_csv_after_mutation(conn, paths);
+            sync_csv_after_mutation(conn, paths)?;
             if json {
                 print_json(&saved);
             } else if !quiet {
@@ -2612,7 +2609,7 @@ pub async fn handle_watches(
         Some(WatchCommands::Dismiss(args)) => {
             let job_id = resolve_target_job_id(conn, &args.target)?;
             let dismissed = dismiss_watch_job(conn, &job_id)?;
-            sync_csv_after_mutation(conn, paths);
+            sync_csv_after_mutation(conn, paths)?;
             if json {
                 print_json(&dismissed);
             } else if !quiet {
@@ -2622,7 +2619,7 @@ pub async fn handle_watches(
         Some(WatchCommands::Reset(args)) => {
             let job_id = resolve_target_job_id(conn, &args.target)?;
             let reset = reset_dismissed_watch_job(conn, &job_id)?;
-            sync_csv_after_mutation(conn, paths);
+            sync_csv_after_mutation(conn, paths)?;
             if json {
                 print_json(&reset);
             } else if !quiet {
@@ -2700,6 +2697,19 @@ mod tests {
         migrate(&conn).unwrap();
         let paths = DataPaths::from_data_dir(std::path::PathBuf::from("/nonexistent/jt-test"));
         (conn, paths)
+    }
+
+    #[test]
+    fn csv_refresh_failure_is_returned_to_the_cli_caller() {
+        let conn = Connection::open_in_memory().unwrap();
+        migrate(&conn).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let paths = DataPaths::from_data_dir(temp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.jobs_csv_path).unwrap();
+
+        let error = sync_csv_after_mutation(&conn, &paths).unwrap_err();
+
+        assert!(error.to_string().contains("CSV"));
     }
 
     fn bare_update_args() -> UpdateArgs {

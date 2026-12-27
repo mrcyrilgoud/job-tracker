@@ -978,7 +978,7 @@ fn write_planned_rows(
         .filter(|row| row.outcome == "added")
         .count();
     if inserted > 0 {
-        super::handlers::sync_csv_after_mutation(conn, paths);
+        super::handlers::sync_csv_after_mutation(conn, paths)?;
     }
     emit_add_summary(
         summarize(false, backup_path, outcome.results),
