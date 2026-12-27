@@ -14,6 +14,10 @@ import { formatLabel } from "@/lib/utils";
 
 export function JobDetailPage() {
   const { id } = useParams<{ id: string }>();
+  return <JobDetail key={id} id={id} />;
+}
+
+function JobDetail({ id }: { id: string | undefined }) {
   const navigate = useNavigate();
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [library, setLibrary] = useState<DocumentListItem[]>([]);
@@ -135,7 +139,7 @@ export function JobDetailPage() {
     return <p className="text-sm text-[var(--muted)]">Loading job…</p>;
   }
 
-  if ((error && !detail) || !detail) {
+  if (!detail) {
     return (
       <div className="mx-auto max-w-4xl space-y-4">
         <Link to="/" className="text-sm text-[var(--muted)] hover:text-[var(--accent)]">

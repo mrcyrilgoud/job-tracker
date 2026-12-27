@@ -1,4 +1,3 @@
-import { formatDistanceToNow } from "date-fns";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 
@@ -9,6 +8,7 @@ import { ArchiveIcon, statusIcons, TrashIcon } from "@/components/icons";
 import { StatusQuickChange } from "@/components/StatusQuickChange";
 import { type JobListSummary, type JobStatus } from "@/lib/schema";
 import {
+  formatRelativeTimestamp,
   jobStatusPresentation,
   postingStateMatters,
   postingStatePresentation,
@@ -111,6 +111,8 @@ export function JobsBoardView({
                       ? postingStatePresentation(job.postingState, job.lastCheckedAt)
                       : null;
                     const isPending = isPendingFavorite?.(job.id);
+                    const appliedDistance = formatRelativeTimestamp(job.appliedAt);
+                    const updatedDistance = appliedDistance ? null : formatRelativeTimestamp(job.updatedAt);
 
                     return (
                       <div
@@ -213,9 +215,7 @@ export function JobsBoardView({
 
                         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)]/60 pt-2.5 text-xs text-[var(--faint)]">
                           <span className="mr-auto">
-                            {job.appliedAt
-                              ? `Applied ${formatDistanceToNow(new Date(job.appliedAt), { addSuffix: true })}`
-                              : `Updated ${formatDistanceToNow(new Date(job.updatedAt), { addSuffix: true })}`}
+                            {appliedDistance ? `Applied ${appliedDistance}` : updatedDistance ? `Updated ${updatedDistance}` : null}
                           </span>
 
                           <div className="flex items-center gap-2">

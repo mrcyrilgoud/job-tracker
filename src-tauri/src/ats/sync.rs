@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::ats::{list_jobs, usable_external_id, AtsJob};
 use crate::companies::get_watch;
@@ -8,6 +8,7 @@ use crate::error::{map_sqlite, AppError, AppResult};
 use crate::filtering::engine::{matches, JobView};
 use crate::filtering::model::FilterCriteria;
 use crate::filtering::resolver::{load_alias_table, resolve_effective_criteria};
+use crate::jobs::board_discovery::discover_from_url;
 use crate::jobs::service::watch_prune_blocks_posting;
 use crate::util::{create_id, normalize_canonical_url, now_iso};
 
@@ -15,6 +16,7 @@ use crate::util::{create_id, normalize_canonical_url, now_iso};
 struct ExistingWatchJob {
     source_external_id: Option<String>,
     canonical_url: String,
+    url: String,
     id: String,
     posting_state: String,
     missing_from_sync_count: i64,
@@ -92,7 +94,7 @@ fn apply_watch_sync_inner(
 
     let mut stmt = conn
         .prepare(
-            "SELECT source_external_id, canonical_url, id, posting_state, missing_from_sync_count
+            "SELECT source_external_id, canonical_url, url, id, posting_state, missing_from_sync_count
              FROM jobs WHERE company_id = ?1 AND source = ?2",
         )
         .map_err(map_sqlite)?;
@@ -105,9 +107,10 @@ fn apply_watch_sync_inner(
                     .and_then(usable_external_id)
                     .map(str::to_owned),
                 canonical_url: row.get(1)?,
-                id: row.get(2)?,
-                posting_state: row.get(3)?,
-                missing_from_sync_count: row.get(4)?,
+                url: row.get(2)?,
+                id: row.get(3)?,
+                posting_state: row.get(4)?,
+                missing_from_sync_count: row.get(5)?,
             })
         })
         .map_err(map_sqlite)?;
@@ -178,61 +181,51 @@ fn apply_watch_sync_inner(
                     ],
                 )
                 .map_err(map_sqlite)?;
-                // Only record the hint when the role is included; a not-included
-                // result must leave the previously recorded value unchanged
-                // (Req 9.5).
-                if included {
-                    conn.execute(
-                        "UPDATE jobs SET title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, posting_state='active', watch_filtered=?4, updated_at=?5 WHERE id=?6",
-                        params![
-                            remote.title,
-                            remote.url,
-                            remote.location,
-                            included_int,
-                            synced_at,
-                            local.id
-                        ],
-                    )
-                    .map_err(map_sqlite)?;
-                } else {
-                    conn.execute(
-                        "UPDATE jobs SET title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, posting_state='active', updated_at=?4 WHERE id=?5",
-                        params![
-                            remote.title,
-                            remote.url,
-                            remote.location,
-                            synced_at,
-                            local.id
-                        ],
-                    )
-                    .map_err(map_sqlite)?;
-                }
-            } else if included {
-                conn.execute(
-                    "UPDATE jobs SET updated_at = CASE WHEN title IS NOT ?1 OR url IS NOT ?2 OR location IS NOT COALESCE(?3, location) OR watch_filtered IS NOT ?4 THEN ?5 ELSE updated_at END, title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0, watch_filtered=?4 WHERE id=?6",
-                    params![
-                        remote.title,
-                        remote.url,
-                        remote.location,
-                        included_int,
-                        synced_at,
-                        local.id
-                    ],
-                )
-                .map_err(map_sqlite)?;
-            } else {
-                conn.execute(
-                    "UPDATE jobs SET updated_at = CASE WHEN title IS NOT ?1 OR url IS NOT ?2 OR location IS NOT COALESCE(?3, location) THEN ?4 ELSE updated_at END, title=?1, url=?2, location=COALESCE(?3, location), missing_from_sync_count=0 WHERE id=?5",
-                    params![
-                        remote.title,
-                        remote.url,
-                        remote.location,
-                        synced_at,
-                        local.id
-                    ],
-                )
-                .map_err(map_sqlite)?;
             }
+
+            // A posting can move between URLs while retaining its provider ID.
+            // Keep the lookup key in step with the displayed URL. If another
+            // job owns the new URL, keep both records and the original link.
+            let mut next_url = remote.url.as_str();
+            let mut next_canonical = canonical_url.as_str();
+            if next_canonical != local.canonical_url
+                && conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM jobs WHERE canonical_url = ?1 AND id != ?2)",
+                        params![next_canonical, local.id],
+                        |row| row.get::<_, bool>(0),
+                    )
+                    .map_err(map_sqlite)?
+            {
+                next_url = &local.url;
+                next_canonical = &local.canonical_url;
+            }
+
+            // An excluded role leaves its previously recorded filter hint in place.
+            conn.execute(
+                "UPDATE jobs SET
+                    updated_at = CASE WHEN title IS NOT :title OR url IS NOT :url
+                        OR canonical_url IS NOT :canonical
+                        OR location IS NOT COALESCE(:location, location)
+                        OR (:included AND watch_filtered IS NOT 1)
+                        OR posting_state = 'inactive'
+                        THEN :at ELSE updated_at END,
+                    title = :title, url = :url, canonical_url = :canonical,
+                    location = COALESCE(:location, location), missing_from_sync_count = 0,
+                    posting_state = CASE WHEN posting_state = 'inactive' THEN 'active' ELSE posting_state END,
+                    watch_filtered = CASE WHEN :included THEN 1 ELSE watch_filtered END
+                 WHERE id = :id",
+                named_params! {
+                    ":title": remote.title,
+                    ":url": next_url,
+                    ":canonical": next_canonical,
+                    ":location": remote.location,
+                    ":included": included,
+                    ":at": synced_at,
+                    ":id": local.id,
+                },
+            )
+            .map_err(map_sqlite)?;
             continue;
         }
 
@@ -333,6 +326,16 @@ fn apply_watch_sync_inner(
         created += 1;
     }
 
+    let has_sibling_board: bool = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM company_watches
+                WHERE company_id = ?1 AND provider = ?2 AND id != ?3
+            )",
+            params![watch.company_id, watch.provider, watch_id],
+            |row| row.get(0),
+        )
+        .map_err(map_sqlite)?;
     let mut deactivated = 0usize;
     for local in &existing {
         if seen_local_ids.contains(local.id.as_str())
@@ -341,6 +344,19 @@ fn apply_watch_sync_inner(
                 .as_deref()
                 .is_some_and(|id| remote_ids.contains(id))
         {
+            continue;
+        }
+        // Only a posting's own board can supply negative evidence. Custom
+        // careers URLs have no detectable board, so they can be attributed
+        // only when the company has a single watch for this provider.
+        let belongs_to_board = discover_from_url(&local.url)
+            .ok()
+            .and_then(|discovery| discovery.board)
+            .filter(|board| board.provider == watch.provider)
+            .map_or(!has_sibling_board, |board| {
+                board.board_slug == watch.board_slug
+            });
+        if !belongs_to_board {
             continue;
         }
         let next_missing = local.missing_from_sync_count + 1;
@@ -934,6 +950,31 @@ mod tests {
     }
 
     #[test]
+    fn absence_on_a_sibling_board_does_not_deactivate_a_role() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let engineering = insert_watch(&connection, &company.id, "greenhouse", "acme-eng").unwrap();
+        let operations = insert_watch(&connection, &company.id, "greenhouse", "acme-ops").unwrap();
+        let engineer = board_role("101", "Engineer", "acme-eng");
+        let operator = board_role("201", "Operator", "acme-ops");
+        let custom = AtsJob {
+            url: "https://careers.acme.example/jobs/202".into(),
+            ..board_role("202", "Analyst", "acme-ops")
+        };
+        apply_watch_sync(&connection, &engineering.id, Ok(vec![engineer])).unwrap();
+        apply_watch_sync(&connection, &operations.id, Ok(vec![operator, custom])).unwrap();
+
+        apply_watch_sync(&connection, &engineering.id, Ok(vec![])).unwrap();
+        let result = apply_watch_sync(&connection, &engineering.id, Ok(vec![])).unwrap();
+        assert_eq!(result["deactivated"], 1);
+        assert_eq!(job_state(&connection, "101").unwrap().1, "inactive");
+        for id in ["201", "202"] {
+            let (_, state, misses) = job_state(&connection, id).unwrap();
+            assert_eq!((state.as_str(), misses), ("active", 0));
+        }
+    }
+
+    #[test]
     fn pruned_role_is_not_rediscovered_and_does_not_mark_a_sibling_missing() {
         let connection = test_connection();
         let company = create_company(&connection, "Acme", None).unwrap();
@@ -1124,15 +1165,63 @@ mod tests {
         assert_eq!(job.0, "New Title");
         assert_eq!(job.1, "active");
         assert_eq!(job.2, 0);
-        let url: String = connection
+        let (url, canonical): (String, String) = connection
             .query_row(
-                "SELECT url FROM jobs WHERE source_external_id = 'role-1'",
+                "SELECT url, canonical_url FROM jobs WHERE source_external_id = 'role-1'",
                 [],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
         assert_eq!(url, "https://job-boards.greenhouse.io/acme/jobs/role-1");
+        assert_eq!(canonical, normalize_canonical_url(&url).unwrap());
         assert_eq!(tombstone_count(&connection), 1);
+    }
+
+    #[test]
+    fn moved_url_owned_by_another_job_keeps_both_records() {
+        let connection = test_connection();
+        let company = create_company(&connection, "Acme", None).unwrap();
+        let watch = insert_watch(&connection, &company.id, "greenhouse", "acme").unwrap();
+        let role = board_role("100", "Board role", "acme");
+        apply_watch_sync(&connection, &watch.id, Ok(vec![role.clone()])).unwrap();
+
+        let reserved = "https://job-boards.greenhouse.io/acme/jobs/100";
+        let (manual, _) = create_job_from_url(
+            &connection,
+            reserved,
+            "Manual role",
+            Some("Another company"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let refreshed = AtsJob {
+            title: "Refreshed board role".into(),
+            url: reserved.into(),
+            ..role.clone()
+        };
+        let result = apply_watch_sync(&connection, &watch.id, Ok(vec![refreshed])).unwrap();
+        assert_eq!(result["created"], 0);
+        let (title, url, canonical): (String, String, String) = connection
+            .query_row(
+                "SELECT title, url, canonical_url FROM jobs WHERE source_external_id = '100'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(title, "Refreshed board role");
+        assert_eq!(url, role.url);
+        assert_eq!(canonical, normalize_canonical_url(&role.url).unwrap());
+        let owner: String = connection
+            .query_row(
+                "SELECT id FROM jobs WHERE canonical_url = ?1",
+                [reserved],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(owner, manual.id);
     }
 
     #[test]

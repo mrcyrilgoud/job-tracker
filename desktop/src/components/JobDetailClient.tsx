@@ -1,5 +1,5 @@
 import { formatDistanceToNow } from "date-fns";
-import { Link } from "react-router-dom";
+import { Link, useBlocker } from "react-router-dom";
 import { useCallback, useEffect, useState } from "react";
 
 import { APPEAL_SCALE_LABEL, AppealSelect } from "@/components/AppealSelect";
@@ -106,7 +106,7 @@ function scoreDetailsFromCompany(company: JobDetail["company"]): ScoreDetails {
   };
 }
 
-function toDraft(initial: Initial): Draft {
+function toDraft(initial: Pick<Initial, keyof Draft>): Draft {
   return {
     title: initial.title,
     companyName: initial.companyName,
@@ -122,6 +122,14 @@ function toDraft(initial: Initial): Draft {
     salaryMin: initial.salaryMin === null ? "" : String(initial.salaryMin),
     salaryMax: initial.salaryMax === null ? "" : String(initial.salaryMax),
   };
+}
+
+function mergeDraft(baseline: Draft, current: Draft, reference: Draft): Draft {
+  const merged = { ...baseline };
+  for (const key of Object.keys(current) as (keyof Draft)[]) {
+    if (current[key] !== reference[key]) Object.assign(merged, { [key]: current[key] });
+  }
+  return merged;
 }
 
 function draftsMatch(a: Draft, b: Draft): boolean {
@@ -213,6 +221,16 @@ export function JobDetailClient({
   ]);
 
   const isDirty = !draftsMatch(draft, saved);
+  const navigation = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      !deleting && isDirty && currentLocation.pathname !== nextLocation.pathname,
+  );
+  const openLeaveDialog = useCallback((dialog: HTMLDialogElement | null) => {
+    if (dialog && !dialog.open) {
+      if (typeof dialog.showModal === "function") dialog.showModal();
+      else dialog.open = true;
+    }
+  }, []);
   const postingInfo = postingStateMatters(draft.status)
     ? postingStatePresentation(posting.state, posting.lastCheckedAt)
     : null;
@@ -282,30 +300,10 @@ export function JobDetailClient({
       const result = await api.updateJob(jobId, updates);
       const detail = result.detail;
       setScoreDetails(scoreDetailsFromCompany(detail.company));
-      const baseline: Draft = {
-        title: detail.job.title,
-        companyName: detail.company.name,
-        status: detail.job.status,
-        appliedAt: detail.job.appliedAt ? detail.job.appliedAt.slice(0, 10) : "",
-        notes: detail.job.notes ?? "",
-        description: detail.job.description ?? "",
-        isFavorite: detail.job.isFavorite,
-        appeal: detail.job.appeal,
-        applicationEase: detail.job.applicationEase,
-        companyStability: detail.job.companyStability,
-        employmentStability: detail.job.employmentStability,
-        salaryMin: detail.job.salaryMin === null ? "" : String(detail.job.salaryMin),
-        salaryMax: detail.job.salaryMax === null ? "" : String(detail.job.salaryMax),
-      };
+      const baseline = toDraft({ ...detail.job, companyName: detail.company.name });
       setSaved(baseline);
-      // Keep only newer local edits over the fresh values returned by the save.
-      setDraft((current) => {
-        const merged = { ...baseline };
-        for (const key of Object.keys(current) as (keyof Draft)[]) {
-          if (current[key] !== attempted[key]) Object.assign(merged, { [key]: current[key] });
-        }
-        return merged;
-      });
+      // Keep edits made while the save was in flight.
+      setDraft((current) => mergeDraft(baseline, current, attempted));
       setJustSaved(true);
       onUpdated({ detail, mode: "save" });
     } catch (err) {
@@ -319,11 +317,11 @@ export function JobDetailClient({
     function onKeyDown(event: KeyboardEvent) {
       if (event.key !== "s" || !(event.metaKey || event.ctrlKey)) return;
       event.preventDefault();
-      if (isDirty && !saving) void save();
+      if (isDirty && !saving && !archiving) void save();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isDirty, saving, save]);
+  }, [archiving, isDirty, saving, save]);
 
   async function toggleFavoriteDirectly() {
     const nextFav = !draft.isFavorite;
@@ -361,51 +359,17 @@ export function JobDetailClient({
     setArchiving(true);
     setError(null);
     try {
-      if (draft.status === "archived") {
-        const res = await api.unarchiveJob(jobId);
-        const detail = res.detail;
-        const baseline = toDraft({
-          ...initial,
-          title: detail.job.title,
-          companyName: detail.company.name,
-          status: detail.job.status,
-          appliedAt: detail.job.appliedAt,
-          notes: detail.job.notes,
-          isFavorite: detail.job.isFavorite,
-          appeal: detail.job.appeal,
-          applicationEase: detail.job.applicationEase,
-          companyStability: detail.job.companyStability,
-          employmentStability: detail.job.employmentStability,
-          salaryMin: detail.job.salaryMin,
-          salaryMax: detail.job.salaryMax,
-        });
-        setSaved(baseline);
-        setDraft(baseline);
-        setJustSaved(true);
-        onUpdated({ detail, mode: "save" });
-      } else {
-        const res = await api.archiveJob(jobId);
-        const detail = res.detail;
-        const baseline = toDraft({
-          ...initial,
-          title: detail.job.title,
-          companyName: detail.company.name,
-          status: detail.job.status,
-          appliedAt: detail.job.appliedAt,
-          notes: detail.job.notes,
-          isFavorite: detail.job.isFavorite,
-          appeal: detail.job.appeal,
-          applicationEase: detail.job.applicationEase,
-          companyStability: detail.job.companyStability,
-          employmentStability: detail.job.employmentStability,
-          salaryMin: detail.job.salaryMin,
-          salaryMax: detail.job.salaryMax,
-        });
-        setSaved(baseline);
-        setDraft(baseline);
-        setJustSaved(true);
-        onUpdated({ detail, mode: "save" });
-      }
+      const { detail } = await (saved.status === "archived"
+        ? api.unarchiveJob(jobId)
+        : api.archiveJob(jobId));
+      const baseline = toDraft({ ...detail.job, companyName: detail.company.name });
+      setScoreDetails(scoreDetailsFromCompany(detail.company));
+      setSaved(baseline);
+      // Archive/restore sets the status. Preserve other edits and any status
+      // change made after the request started.
+      setDraft((current) => mergeDraft(baseline, current, { ...saved, status: draft.status }));
+      setJustSaved(true);
+      onUpdated({ detail, mode: "save" });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update archive status");
     } finally {
@@ -442,7 +406,7 @@ export function JobDetailClient({
       <form
         onSubmit={(event) => {
           event.preventDefault();
-          void save();
+          if (isDirty && !saving && !archiving) void save();
         }}
         className="card overflow-hidden"
       >
@@ -758,7 +722,7 @@ export function JobDetailClient({
             <button
               type="button"
               onClick={() => setShowDeleteModal(true)}
-              disabled={deleting || saving}
+              disabled={deleting || saving || archiving}
               className="btn btn-ghost text-[var(--danger)] hover:bg-[var(--danger-soft)] flex items-center gap-1.5 text-xs py-1.5 px-2.5"
               title="Permanently delete job from database and CSV"
             >
@@ -774,7 +738,7 @@ export function JobDetailClient({
               disabled={archiving || saving}
               className="btn btn-secondary flex items-center gap-1.5"
               title={
-                draft.status === "archived"
+                saved.status === "archived"
                   ? "Restore this role to the active pipeline"
                   : "Archive this role if you are not actively considering it"
               }
@@ -784,7 +748,7 @@ export function JobDetailClient({
               ) : (
                 <ArchiveIcon size={14} />
               )}
-              <span>{draft.status === "archived" ? "Restore role" : "Archive"}</span>
+              <span>{saved.status === "archived" ? "Restore role" : "Archive"}</span>
             </button>
 
             {isDirty ? (
@@ -809,12 +773,37 @@ export function JobDetailClient({
               {checking ? <span className="spinner" /> : null}
               {checking ? "Checking…" : "Check posting"}
             </button>
-            <button type="submit" disabled={!isDirty || saving} className="btn btn-primary">
+            <button type="submit" disabled={!isDirty || saving || archiving} className="btn btn-primary">
               {saving ? "Saving…" : "Save"}
             </button>
           </div>
         </div>
       </form>
+
+      {navigation.state === "blocked" ? (
+        <dialog
+          ref={openLeaveDialog}
+          aria-labelledby="discard-job-draft-title"
+          className="card m-auto w-full max-w-md space-y-4 p-6 text-[var(--foreground)] backdrop:bg-black/40"
+          onCancel={(event) => {
+            event.preventDefault();
+            navigation.reset();
+          }}
+        >
+          <h3 id="discard-job-draft-title" className="font-display text-lg font-semibold">
+            Discard unsaved changes?
+          </h3>
+          <p className="text-sm text-[var(--muted)]">Your edits to this job will be lost if you leave.</p>
+          <div className="flex justify-end gap-2">
+            <button type="button" autoFocus className="btn btn-secondary" onClick={navigation.reset}>
+              Keep editing
+            </button>
+            <button type="button" className="btn btn-primary" onClick={navigation.proceed} disabled={saving}>
+              Discard and leave
+            </button>
+          </div>
+        </dialog>
+      ) : null}
 
       {showDeleteModal ? (
         <div

@@ -3,13 +3,13 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{map_sqlite, AppError, AppResult};
 use crate::jobs::service::{
     add_job_event, create_job_from_url, get_job_by_id, job_cols, map_job, update_job,
-    watch_prune_blocks_url, UpdateJobInput, JOB_COL_COUNT,
+    watch_prune_blocks_url, UpdateJobInput,
 };
 use crate::models::{is_job_status, Job};
 use crate::util::{normalize_canonical_url, now_iso};
@@ -268,31 +268,47 @@ fn write_sync_state(state: &SyncState) -> AppResult<()> {
     Ok(())
 }
 
-fn load_job_rows(conn: &Connection) -> AppResult<Vec<(Job, String)>> {
-    // NON-DESTRUCTIVE CSV CONTRACT (Requirements 18.2, 18.3, 18.4):
-    // CSV export row selection is intentionally INDEPENDENT of watchlist
-    // Filter_Criteria and the `jobs.watch_filtered` hint. This SELECT chooses
-    // rows solely by the existing pipeline-tracking columns
-    // (`is_new_from_watch`, `watch_disposition`) — never by filter match
-    // results. Filtering only affects on-screen watch listings; it must never
-    // change what is stored or exported here. Do NOT add references to
-    // `filter_criteria`, `watch_filtered`, or the filter engine to this query.
-    //
-    // Pending watch discoveries and dismissed watch roles stay out of jobs.csv —
-    // only pipeline jobs the user is tracking are exported.
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {}, c.name
-         FROM jobs j INNER JOIN companies c ON j.company_id = c.id
-         WHERE j.is_new_from_watch = 0
-           AND (j.watch_disposition IS NULL OR j.watch_disposition != 'dismissed')",
-        job_cols(Some("j"))
-    ))?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok((map_job(row)?, row.get::<_, String>(JOB_COL_COUNT)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(rows)
+// Export follows pipeline membership, independent of watchlist filter criteria.
+// Pending watch discoveries and dismissed watch roles stay out of jobs.csv.
+const CSV_EXPORT_FROM: &str = "FROM jobs j INNER JOIN companies c ON j.company_id = c.id
+    WHERE j.is_new_from_watch = 0
+      AND (j.watch_disposition IS NULL OR j.watch_disposition != 'dismissed')";
+
+struct ExportRow {
+    id: String,
+    canonical_url: String,
+    source: String,
+    posting_state: String,
+    updated_at: String,
+    fields: EditableFields,
+}
+
+fn map_export_row(row: &Row<'_>) -> rusqlite::Result<ExportRow> {
+    Ok(ExportRow {
+        id: row.get(0)?,
+        canonical_url: row.get(1)?,
+        source: row.get(2)?,
+        posting_state: row.get(3)?,
+        updated_at: row.get(4)?,
+        fields: EditableFields {
+            url: row.get(5)?,
+            title: row.get(6)?,
+            company: row.get(7)?,
+            status: row.get(8)?,
+            applied_at: row.get(9)?,
+            notes: row.get(10)?,
+            location: row.get(11)?,
+            latest_note: None,
+            appeal: row.get(12)?,
+            appeal_in_file: false,
+            application_ease: row.get(13)?,
+            application_ease_in_file: false,
+            company_stability: row.get(14)?,
+            company_stability_in_file: false,
+            employment_stability: row.get(15)?,
+            employment_stability_in_file: false,
+        },
+    })
 }
 
 fn editable_from_db(job: &Job, company_name: &str, latest_note: Option<String>) -> EditableFields {
@@ -331,48 +347,55 @@ fn export_jobs_csv_with_last_import_at(
     last_import_at: Option<String>,
 ) -> AppResult<ExportResult> {
     let sync = read_sync_state(csv_path);
-    let rows = load_job_rows(conn)?;
     let mut next_rows = HashMap::new();
     let mut csv_rows = vec![CSV_HEADERS
         .iter()
         .map(|s| (*s).to_string())
         .collect::<Vec<_>>()];
 
-    for (job, company_name) in &rows {
-        let previous = sync.rows.get(&job.id);
-        let latest_note = if let Some(overrides) = latest_note_overrides {
-            if overrides.contains_key(&job.id) {
-                overrides.get(&job.id).cloned().flatten()
-            } else {
-                previous.and_then(|p| p.fields.latest_note.clone())
-            }
-        } else {
-            previous.and_then(|p| p.fields.latest_note.clone())
-        };
-        let fields = editable_from_db(job, company_name, latest_note);
-        let csv_rev = previous.map(|p| p.csv_rev).unwrap_or(0) + 1;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT j.id, j.canonical_url, j.source, j.posting_state, j.updated_at,
+                j.url, j.title, c.name, j.status, j.applied_at, j.notes, j.location,
+                j.appeal, j.application_ease, c.company_stability, c.employment_stability
+         {CSV_EXPORT_FROM}"
+    ))?;
+    for row in stmt.query_map([], map_export_row)? {
+        let ExportRow {
+            id,
+            canonical_url,
+            source,
+            posting_state,
+            updated_at,
+            mut fields,
+        } = row?;
+        let previous = sync.rows.get(&id);
+        fields.latest_note = latest_note_overrides
+            .and_then(|overrides| overrides.get(&id))
+            .cloned()
+            .unwrap_or_else(|| previous.and_then(|row| row.fields.latest_note.clone()));
+        let csv_rev = previous.map(|row| row.csv_rev).unwrap_or(0) + 1;
         next_rows.insert(
-            job.id.clone(),
+            id.clone(),
             SyncRowState {
                 csv_rev,
                 fields: fields.clone(),
             },
         );
         csv_rows.push(vec![
-            job.id.clone(),
+            id,
             fields.company,
             csv_rev.to_string(),
             fields.url,
-            job.canonical_url.clone(),
+            canonical_url,
             fields.title,
             fields.status,
             fields.applied_at.unwrap_or_default(),
             fields.notes.unwrap_or_default(),
             fields.location.unwrap_or_default(),
             fields.latest_note.unwrap_or_default(),
-            job.source.clone(),
-            job.posting_state.clone(),
-            job.updated_at.clone(),
+            source,
+            posting_state,
+            updated_at,
             fields
                 .appeal
                 .map(|score| score.to_string())
@@ -418,7 +441,7 @@ fn export_jobs_csv_with_last_import_at(
     Ok(ExportResult {
         path: csv_path.display().to_string(),
         exported_at,
-        row_count: rows.len(),
+        row_count: csv_rows.len() - 1,
     })
 }
 
@@ -437,24 +460,23 @@ fn company_name_for_job(conn: &Connection, company_id: &str) -> AppResult<String
 fn find_job_by_id_or_canonical(
     conn: &Connection,
     id: Option<&str>,
-    url: &str,
+    canonical_url: Option<&str>,
 ) -> AppResult<Option<Job>> {
     if let Some(id) = id {
         if let Some(job) = get_job_by_id(conn, id)? {
             return Ok(Some(job));
         }
     }
-    if url.trim().is_empty() {
+    let Some(canonical_url) = canonical_url else {
         return Ok(None);
-    }
-    let canonical = normalize_canonical_url(url).map_err(AppError::from)?;
+    };
     let job = conn
         .query_row(
             &format!(
                 "SELECT {} FROM jobs j INNER JOIN companies c ON j.company_id = c.id WHERE j.canonical_url = ?1",
                 job_cols(Some("j"))
             ),
-            params![canonical],
+            params![canonical_url],
             map_job,
         )
         .optional()
@@ -545,6 +567,7 @@ struct ParsedCsvRow {
     row_number: usize,
     key: String,
     id: Option<String>,
+    canonical_url: Option<String>,
     fields: EditableFields,
 }
 
@@ -630,7 +653,8 @@ fn plan_score_cells(
 ) -> AppResult<HashMap<String, HashMap<String, ScoreCellPlan>>> {
     let mut groups: HashMap<(String, String), Vec<ScoreCandidate>> = HashMap::new();
     for row in rows {
-        let existing = find_job_by_id_or_canonical(conn, row.id.as_deref(), &row.fields.url)?;
+        let existing =
+            find_job_by_id_or_canonical(conn, row.id.as_deref(), row.canonical_url.as_deref())?;
         let Some(existing) = existing else {
             for (field, present, value) in [
                 (
@@ -906,8 +930,24 @@ fn import_jobs_csv_inner(
         } else {
             None
         };
+        let url = get("url").trim().to_string();
+        let canonical_url = if url.is_empty() {
+            None
+        } else {
+            match normalize_canonical_url(&url) {
+                Ok(canonical) => Some(canonical),
+                Err(message) => {
+                    result.summary.skipped += 1;
+                    result.errors.push(serde_json::json!({
+                        "row": row_number,
+                        "message": message
+                    }));
+                    continue;
+                }
+            }
+        };
         let csv_fields = EditableFields {
-            url: get("url").trim().to_string(),
+            url,
             title: get("title").trim().to_string(),
             company: get("company").trim().to_string(),
             status: get("status").trim().to_string(),
@@ -937,6 +977,7 @@ fn import_jobs_csv_inner(
             row_number,
             key,
             id,
+            canonical_url,
             fields: csv_fields,
         });
     }
@@ -1029,7 +1070,7 @@ fn process_row(
             Some(ScoreCellPlan::Apply)
         )
     };
-    let existing = find_job_by_id_or_canonical(conn, id, &csv_fields.url)?;
+    let existing = find_job_by_id_or_canonical(conn, id, row.canonical_url.as_deref())?;
 
     if existing.is_none() {
         if csv_fields.url.is_empty() || csv_fields.title.is_empty() || csv_fields.company.is_empty()
@@ -1329,7 +1370,11 @@ pub fn sync_jobs_csv_with_disk(
             exported_at: read_sync_state(csv_path)
                 .last_export_at
                 .unwrap_or_else(now_iso),
-            row_count: load_job_rows(&conn)?.len(),
+            row_count: conn.query_row(
+                &format!("SELECT count(*) {CSV_EXPORT_FROM}"),
+                [],
+                |row| row.get(0),
+            )?,
         };
         return Ok((Some(imported), exported));
     }
@@ -1359,6 +1404,35 @@ mod tests {
     fn parse_csv_quotes() {
         let rows = parse_csv("a,b\n\"x,\"\"y\"\",z\",1\n");
         assert_eq!(rows[1][0], "x,\"y\",z");
+    }
+
+    #[test]
+    fn csv_sync_skips_invalid_url_and_imports_valid_row_and_score() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("job-tracker.db");
+        let csv_path = dir.path().join("jobs.csv");
+        let conn = Connection::open(&db_path).unwrap();
+        migrate(&conn).unwrap();
+        fs::write(
+            &csv_path,
+            "url,title,company,status,company_stability\n\
+             invalid-url,Invalid row,Acme,wishlist,1\n\
+             https://example.test/job/1,Valid row,Acme,applied,4\n",
+        )
+        .unwrap();
+
+        let (imported, exported) = sync_jobs_csv_with_disk(&db_path, &csv_path).unwrap();
+        let imported = imported.unwrap();
+        assert_eq!(imported.summary.skipped, 1);
+        assert_eq!(imported.summary.created, 1);
+        assert_eq!(imported.summary.conflicts, 0);
+        assert_eq!(imported.errors[0]["row"], 2);
+        assert_eq!(exported.row_count, 1);
+        let job = find_job_by_id_or_canonical(&conn, None, Some("https://example.test/job/1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.status, "applied");
+        assert_eq!(job.company_stability, Some(4));
     }
 
     #[test]
@@ -1658,11 +1732,6 @@ mod tests {
         assert!(filtered_ids.contains(&job1.id));
         assert!(filtered_ids.contains(&job2.id));
         assert!(filtered_ids.contains(&job3.id));
-
-        // Also confirm the underlying selection is stable directly.
-        let rows = load_job_rows(&conn).unwrap();
-        let load_ids: HashSet<String> = rows.into_iter().map(|(job, _)| job.id).collect();
-        assert_eq!(load_ids, expected_ids);
     }
 
     #[test]
@@ -1778,14 +1847,13 @@ https://example.com/job/new-appeal,New role,Globex,wishlist,2
         )
         .unwrap();
         assert_eq!(created.summary.created, 1);
-        let jobs = load_job_rows(&conn).unwrap();
-        let new_job = jobs
-            .iter()
-            .find(|(job, _)| job.url.contains("new-appeal"))
-            .unwrap();
-        assert_eq!(new_job.0.appeal, Some(2));
-        assert_eq!(new_job.0.application_ease, None);
-        assert!(!new_job.0.is_favorite);
+        let new_job =
+            find_job_by_id_or_canonical(&conn, None, Some("https://example.com/job/new-appeal"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(new_job.appeal, Some(2));
+        assert_eq!(new_job.application_ease, None);
+        assert!(!new_job.is_favorite);
     }
 
     #[test]
@@ -1923,14 +1991,13 @@ https://example.com/job/new-ease,New role,Globex,wishlist,2
         )
         .unwrap();
         assert_eq!(created.summary.created, 1);
-        let jobs = load_job_rows(&conn).unwrap();
-        let new_job = jobs
-            .iter()
-            .find(|(job, _)| job.url.contains("new-ease"))
-            .unwrap();
-        assert_eq!(new_job.0.application_ease, Some(2));
-        assert_eq!(new_job.0.appeal, None);
-        assert!(!new_job.0.is_favorite);
+        let new_job =
+            find_job_by_id_or_canonical(&conn, None, Some("https://example.com/job/new-ease"))
+                .unwrap()
+                .unwrap();
+        assert_eq!(new_job.application_ease, Some(2));
+        assert_eq!(new_job.appeal, None);
+        assert!(!new_job.is_favorite);
     }
 
     /// Set the company-owned score through the same service used by the UI,
@@ -2949,12 +3016,11 @@ https://example.com/job/new-no-column,New role,Globex,wishlist
         .unwrap();
         assert_eq!(created.summary.created, 1);
         let conn = Connection::open(&db_path).unwrap();
-        let jobs = load_job_rows(&conn).unwrap();
         let find = |slug: &str| {
-            jobs.iter()
-                .find(|(job, _)| job.url.ends_with(slug))
+            let url = format!("https://example.com/job/{slug}");
+            find_job_by_id_or_canonical(&conn, None, Some(&url))
                 .unwrap()
-                .0
+                .unwrap()
                 .company_stability
         };
         assert_eq!(find("new-blank"), None);

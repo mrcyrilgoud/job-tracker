@@ -1,12 +1,13 @@
 // @vitest-environment jsdom
 import { act } from "react";
-import { MemoryRouter } from "react-router-dom";
+import { createMemoryRouter, Link, RouterProvider } from "react-router-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { JobDetail } from "@/lib/schema";
 
 const apiMocks = vi.hoisted(() => ({
   updateJob: vi.fn(),
+  archiveJob: vi.fn(),
 }));
 
 vi.mock("@/lib/api", () => ({ api: apiMocks }));
@@ -79,6 +80,7 @@ function detailWith(companyStability: number | null): JobDetail {
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   apiMocks.updateJob.mockReset();
+  apiMocks.archiveJob.mockReset();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -91,17 +93,25 @@ afterEach(() => {
 });
 
 function render(onUpdated = vi.fn(), overrides: InitialOverrides = {}) {
+  const router = createMemoryRouter([
+    {
+      path: "/jobs/job-1",
+      element: (
+        <>
+          <Link to="/">All jobs</Link>
+          <JobDetailClient
+            jobId="job-1"
+            initial={{ ...initial, ...overrides }}
+            companyNames={[]}
+            onUpdated={onUpdated}
+          />
+        </>
+      ),
+    },
+    { path: "/", element: <h1>Jobs list</h1> },
+  ], { initialEntries: ["/jobs/job-1"] });
   act(() =>
-    root.render(
-      <MemoryRouter>
-        <JobDetailClient
-          jobId="job-1"
-          initial={{ ...initial, ...overrides }}
-          companyNames={[]}
-          onUpdated={onUpdated}
-        />
-      </MemoryRouter>,
-    ),
+    root.render(<RouterProvider router={router} />),
   );
   return container.querySelector<HTMLSelectElement>("#job-company-stability")!;
 }
@@ -203,6 +213,41 @@ it("preserves score edits and dirty state when saving fails", async () => {
   expect(container.textContent).toContain("Network unavailable");
 });
 
+it("keeps unsaved notes when archiving and saves them independently", async () => {
+  const detail = detailWith(2);
+  detail.job = {
+    ...detail.job,
+    status: "archived",
+    description: "Description updated by CLI",
+  };
+  apiMocks.archiveJob.mockResolvedValue({ detail });
+  apiMocks.updateJob.mockResolvedValue({
+    detail: { ...detail, job: { ...detail.job, notes: "Draft notes" } },
+  });
+  render();
+  const notes = container.querySelector<HTMLTextAreaElement>("#job-notes")!;
+  act(() => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(
+      notes,
+      "Draft notes",
+    );
+    notes.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const archive = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Archive",
+  )!;
+  await act(async () => archive.click());
+
+  expect(apiMocks.archiveJob).toHaveBeenCalledWith("job-1");
+  expect(notes.value).toBe("Draft notes");
+  expect(container.textContent).toContain("Unsaved changes");
+  expect(container.querySelector<HTMLTextAreaElement>("#job-description")?.value).toBe(
+    "Description updated by CLI",
+  );
+  await act(async () => saveButton().click());
+  expect(apiMocks.updateJob).toHaveBeenCalledWith("job-1", { notes: "Draft notes" });
+});
+
 it("marks the form dirty on a stability change and clean when reverted", () => {
   const select = render();
   choose(select, "5");
@@ -267,4 +312,22 @@ it("uses the existing leave warning only while a score edit is dirty", () => {
   const dirty = new Event("beforeunload", { cancelable: true });
   window.dispatchEvent(dirty);
   expect(dirty.defaultPrevented).toBe(true);
+});
+
+it("keeps unsaved edits when canceling in-app navigation", async () => {
+  const score = render();
+  choose(score, "5");
+  const followJobsLink = () =>
+    act(async () => container.querySelector<HTMLAnchorElement>('a[href="/"]')!.click());
+  await followJobsLink();
+  expect(container.textContent).toContain("Discard unsaved changes?");
+  const button = (label: string) => [...container.querySelectorAll("button")].find(
+    (element) => element.textContent === label,
+  )!;
+  await act(async () => button("Keep editing").click());
+  expect(score.value).toBe("5");
+  expect(container.textContent).toContain("Unsaved changes");
+  await followJobsLink();
+  await act(async () => button("Discard and leave").click());
+  expect(container.querySelector("h1")?.textContent).toBe("Jobs list");
 });

@@ -213,7 +213,11 @@ export function StatusQuickChange({
                     aria-checked={selected}
                     className={`status-quick-option ${selected ? "is-selected" : ""}`}
                     onMouseEnter={() => setActiveIndex(index)}
-                    onClick={() => selectStatus(status)}
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      selectStatus(status);
+                    }}
                   >
                     <span className={`status-quick-option-icon ${toneClasses[info.tone]}`}>
                       <Icon size={14} />

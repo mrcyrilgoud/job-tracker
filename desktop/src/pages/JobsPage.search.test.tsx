@@ -11,18 +11,20 @@ const apiMocks = vi.hoisted(() => ({
   listJobIds: vi.fn(),
   getJobsDashboard: vi.fn(),
   listCompanies: vi.fn(),
+  updateJob: vi.fn(),
   deleteJob: vi.fn(),
   deleteJobs: vi.fn(),
   unarchiveJobs: vi.fn(),
   reportRefreshFailed: vi.fn(),
   onRunSettled: vi.fn(() => () => {}),
-  formatDistanceToNow: vi.fn(() => "just now"),
+  formatDistanceToNow: vi.fn(),
 }));
 
-vi.mock("date-fns", async (importOriginal) => ({
-  ...await importOriginal<typeof import("date-fns")>(),
-  formatDistanceToNow: apiMocks.formatDistanceToNow,
-}));
+vi.mock("date-fns", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("date-fns")>();
+  apiMocks.formatDistanceToNow.mockImplementation(actual.formatDistanceToNow);
+  return { ...actual, formatDistanceToNow: apiMocks.formatDistanceToNow };
+});
 vi.mock("@/lib/api", () => ({ api: apiMocks }));
 vi.mock("@/lib/RunMonitorContext", () => ({
   useRunMonitorActions: () => ({ onRunSettled: apiMocks.onRunSettled, reportRefreshFailed: apiMocks.reportRefreshFailed }),
@@ -113,6 +115,7 @@ describe("JobsPage live search suggestions", () => {
     apiMocks.listJobIds.mockReset();
     apiMocks.getJobsDashboard.mockReset();
     apiMocks.listCompanies.mockReset();
+    apiMocks.updateJob.mockReset();
     apiMocks.deleteJob.mockReset();
     apiMocks.deleteJobs.mockReset();
     apiMocks.unarchiveJobs.mockReset();
@@ -296,6 +299,70 @@ describe("JobsPage live search suggestions", () => {
     });
     expect(input.value).toBe("Role 12");
     expect(apiMocks.formatDistanceToNow).not.toHaveBeenCalled();
+  });
+
+  it("renders only the newly loaded list cards when appending a page", async () => {
+    const jobs = Array.from({ length: 200 }, (_, index) => makeJob(`role-${index}`, `Role ${index}`));
+    apiMocks.listJobsPage.mockImplementation(async (_filters, cursor) => ({
+      jobs: cursor ? jobs.slice(100) : jobs.slice(0, 100),
+      totalCount: jobs.length,
+      nextCursor: cursor ? null : { updatedAt: jobs[99].job.updatedAt, id: jobs[99].job.id },
+    }));
+    await mount();
+    apiMocks.formatDistanceToNow.mockClear();
+
+    const loadMore = [...host.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent === "Load more")!;
+    await act(async () => loadMore.click());
+
+    expect(host.querySelectorAll('a[href^="/jobs/role-"]')).toHaveLength(200);
+    expect(apiMocks.formatDistanceToNow).toHaveBeenCalledTimes(100);
+  });
+
+  it.each(["/", "/?view=board"])("renders jobs with an invalid legacy application date on %s", async (url) => {
+    const item = makeJob("legacy-date", "Role imported from CSV");
+    item.job.status = "applied";
+    item.job.appliedAt = "not recorded";
+    apiMocks.listJobsPage.mockResolvedValue({ jobs: [item], totalCount: 1, nextCursor: null });
+
+    await mount(url);
+
+    expect(host.querySelector('a[href="/jobs/legacy-date"]')?.textContent).toContain("Role imported from CSV");
+    expect(host.textContent).toContain("Updated");
+    expect(host.textContent).not.toContain("Applied Invalid Date");
+  });
+
+  it("shows a later external status change after an optimistic update leaves its filter", async () => {
+    const item = makeJob("changing-status", "Status change example");
+    apiMocks.listJobsPage.mockImplementation(async (filters) => ({
+      jobs: filters?.status && filters.status !== item.job.status ? [] : [{ ...item, job: { ...item.job } }],
+      totalCount: 1,
+      nextCursor: null,
+    }));
+    apiMocks.updateJob.mockImplementation(async () => {
+      item.job.status = "applied";
+      return { detail: { job: { ...item.job } } };
+    });
+    await mount("/?status=wishlist");
+
+    await act(async () => host.querySelector<HTMLButtonElement>(".status-quick-trigger")!.click());
+    await act(async () => {
+      const option = [...document.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]')]
+        .find((button) => button.textContent?.trim() === "Applied")!;
+      option.click();
+    });
+    expect(apiMocks.updateJob).toHaveBeenCalledWith("changing-status", { status: "applied" });
+    expect(host.querySelector('[data-testid="location"]')?.textContent).toBe("/");
+    expect(host.querySelector('a[href="/jobs/changing-status"]')).toBeNull();
+
+    item.job.status = "interviewing";
+    await act(async () => {
+      [...host.querySelectorAll<HTMLAnchorElement>("a")]
+        .find((link) => link.textContent?.trim().startsWith("All active"))!.click();
+    });
+
+    const status = host.querySelector('a[href="/jobs/changing-status"] .status-quick-trigger');
+    expect(status?.textContent?.trim()).toBe("Interviewing");
   });
 
   it.each(["/", "/?status=applied&view=board"])("sorts by Ease in both directions from %s", async (url) => {

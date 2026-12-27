@@ -192,7 +192,7 @@ export function JobsPage() {
   const selectAllSequenceRef = useRef(0);
   const statusRequestSequenceRef = useRef(0);
   const statusRequestByJobRef = useRef(new Map<string, number>());
-  const statusOverridesRef = useRef(new Map<string, { requestId: number; status: JobStatus }>());
+  const statusOverridesRef = useRef(new Map<string, JobStatus>());
   const jobsQueueRef = useRef<{
     running: boolean;
     activeKey: string | null;
@@ -382,16 +382,11 @@ export function JobsPage() {
               request.sortSpec,
             );
             if (request.sequence === loadSequenceRef.current && request.key === activeRequestKeyRef.current) {
+              const mergedJobs = result.jobs.map((item) => {
+                const status = statusOverridesRef.current.get(item.job.id);
+                return !status || item.job.status === status ? item : { ...item, job: { ...item.job, status } };
+              });
               setJobs((previous) => {
-                const mergedJobs = result.jobs.map((item) => {
-                  const override = statusOverridesRef.current.get(item.job.id);
-                  if (!override) return item;
-                  if (item.job.status === override.status) {
-                    statusOverridesRef.current.delete(item.job.id);
-                    return item;
-                  }
-                  return { ...item, job: { ...item.job, status: override.status } };
-                });
                 if (!request.cursor) return mergedJobs;
                 const seen = new Set(previous.map((item) => item.job.id));
                 return [...previous, ...mergedJobs.filter((item) => !seen.has(item.job.id))];
@@ -668,7 +663,7 @@ export function JobsPage() {
     const previousStatus = currentItem.job.status;
     const requestId = ++statusRequestSequenceRef.current;
     statusRequestByJobRef.current.set(jobId, requestId);
-    statusOverridesRef.current.set(jobId, { requestId, status: nextStatus });
+    statusOverridesRef.current.set(jobId, nextStatus);
     setStatusMutations((current) => ({
       ...current,
       [jobId]: { requestId, previousStatus, nextStatus, pending: true },
@@ -696,7 +691,8 @@ export function JobsPage() {
             : item,
         ),
       );
-      statusOverridesRef.current.set(jobId, { requestId, status: res.detail.job.status });
+      // The forced refresh invalidates earlier requests, so only pending writes need overrides.
+      statusOverridesRef.current.delete(jobId);
       setStatusMutations((current) => {
         const next = { ...current };
         delete next[jobId];

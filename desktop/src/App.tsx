@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, type ReactNode } from "react";
-import { BrowserRouter, Route, Routes } from "react-router-dom";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { createBrowserRouter, createRoutesFromElements, Route, RouterProvider } from "react-router-dom";
 
 import { Layout } from "@/components/Layout";
 import { api } from "@/lib/api";
@@ -85,24 +85,37 @@ export function App() {
     return <BrowserOnlyNotice />;
   }
 
+  return <DesktopRoutes />;
+}
+
+function createDesktopRouter() {
+  return createBrowserRouter(createRoutesFromElements(
+    <Route element={<Layout />}>
+      <Route index element={<LazyRoute><JobsPage /></LazyRoute>} />
+      <Route path="jobs/new" element={<LazyRoute><NewJobPage /></LazyRoute>} />
+      <Route path="jobs/:id" element={<LazyRoute><JobDetailPage /></LazyRoute>} />
+      <Route path="documents" element={<LazyRoute><DocumentsPage /></LazyRoute>} />
+      <Route path="new-roles" element={<LazyRoute><NewRolesPage /></LazyRoute>} />
+      <Route path="companies" element={<LazyRoute><CompaniesPage /></LazyRoute>} />
+      <Route path="companies/:id" element={<LazyRoute><CompanyDetailPage /></LazyRoute>} />
+      <Route path="settings" element={<LazyRoute><SettingsPage /></LazyRoute>} />
+    </Route>
+  ));
+}
+
+function DesktopRoutes() {
+  const [router, setRouter] = useState<ReturnType<typeof createDesktopRouter> | null>(null);
+  useEffect(() => {
+    const desktopRouter = createDesktopRouter();
+    setRouter(desktopRouter);
+    return () => desktopRouter.dispose();
+  }, []);
+
   return (
     <ThemeProvider>
       {/* Outside the router so run state survives route changes (Req 2.4, 12.1). */}
       <RunMonitorProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route element={<Layout />}>
-              <Route index element={<LazyRoute><JobsPage /></LazyRoute>} />
-              <Route path="jobs/new" element={<LazyRoute><NewJobPage /></LazyRoute>} />
-              <Route path="jobs/:id" element={<LazyRoute><JobDetailPage /></LazyRoute>} />
-              <Route path="documents" element={<LazyRoute><DocumentsPage /></LazyRoute>} />
-              <Route path="new-roles" element={<LazyRoute><NewRolesPage /></LazyRoute>} />
-              <Route path="companies" element={<LazyRoute><CompaniesPage /></LazyRoute>} />
-              <Route path="companies/:id" element={<LazyRoute><CompanyDetailPage /></LazyRoute>} />
-              <Route path="settings" element={<LazyRoute><SettingsPage /></LazyRoute>} />
-            </Route>
-          </Routes>
-        </BrowserRouter>
+        {router ? <RouterProvider router={router} /> : <RouteLoadingFallback />}
       </RunMonitorProvider>
     </ThemeProvider>
   );
