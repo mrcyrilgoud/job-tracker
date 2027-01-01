@@ -72,6 +72,7 @@ pub struct ApplyRow {
     pub unfavorite: Option<bool>,
     pub salary_min: FieldUpdate<i64>,
     pub salary_max: FieldUpdate<i64>,
+    pub new_url: Option<String>,
 }
 
 /// `Omitted` leaves the column unchanged. `Clear` is JSON `null` and becomes
@@ -224,6 +225,7 @@ pub fn apply_row_target(row: &ApplyRow) -> AppResult<ApplyRowTarget> {
 /// `favorite` / `unfavorite` become `is_favorite` only when that key is
 /// present. An omitted favorite stays `None` and does not read the stored
 /// flag. The row's `url` is an identity key, not `UpdateJobInput.url`.
+/// `newUrl` / `new_url` is the replacement posting link.
 pub fn input_from_apply_row(
     row: &ApplyRow,
     existing_notes: Option<&str>,
@@ -269,7 +271,7 @@ pub fn input_from_apply_row(
         notes,
         description: text_update(&row.description, row.clear_description),
         location: text_update(&row.location, None),
-        url: None,
+        url: row.new_url.clone(),
         is_new_from_watch: None,
         is_favorite,
         appeal: score_update(&row.appeal, row.clear_appeal),
@@ -355,6 +357,7 @@ enum Key {
     Unfavorite,
     SalaryMin,
     SalaryMax,
+    NewUrl,
 }
 
 fn lookup_key(raw: &str) -> Option<Key> {
@@ -397,6 +400,7 @@ fn lookup_key(raw: &str) -> Option<Key> {
         "unfavorite" => Key::Unfavorite,
         "salaryMin" | "salary_min" => Key::SalaryMin,
         "salaryMax" | "salary_max" => Key::SalaryMax,
+        "newUrl" | "new_url" => Key::NewUrl,
         _ => return None,
     })
 }
@@ -404,6 +408,11 @@ fn lookup_key(raw: &str) -> Option<Key> {
 fn is_delete_key(raw: &str) -> bool {
     let folded = raw.replace(['-', '_'], "").to_ascii_lowercase();
     matches!(folded.as_str(), "delete" | "harddelete")
+}
+
+fn is_canonical_url_key(raw: &str) -> bool {
+    let folded = raw.replace(['-', '_'], "").to_ascii_lowercase();
+    folded == "canonicalurl"
 }
 
 fn parse_apply_object(object: &Map<String, Value>) -> AppResult<ApplyRow> {
@@ -416,6 +425,11 @@ fn parse_apply_object(object: &Map<String, Value>) -> AppResult<ApplyRow> {
             )));
         }
         let Some(key) = lookup_key(raw_key) else {
+            if is_canonical_url_key(raw_key) {
+                return Err(AppError::from(
+                    "canonicalUrl is computed from the posting URL. To change a job's link, set newUrl. url identifies the existing job",
+                ));
+            }
             return Err(AppError::from(format!("Unknown field '{raw_key}'")));
         };
         if let Some((_, first)) = seen.iter().find(|(seen_key, _)| *seen_key == key) {
@@ -492,6 +506,7 @@ fn assign_field(row: &mut ApplyRow, key: Key, raw_key: &str, value: &Value) -> A
         Key::Unfavorite => row.unfavorite = Some(parse_bool(raw_key, value)?),
         Key::SalaryMin => row.salary_min = parse_salary_amount(raw_key, value)?,
         Key::SalaryMax => row.salary_max = parse_salary_amount(raw_key, value)?,
+        Key::NewUrl => row.new_url = Some(parse_identity(raw_key, value)?),
     }
     Ok(())
 }
@@ -866,6 +881,32 @@ mod tests {
             bonus.to_string().contains("Unknown field 'bonus'"),
             "{bonus}"
         );
+
+        let canonical =
+            parse_apply_line(r#"{"id":"job-1","canonical_url":"https://example.com/jobs/2"}"#)
+                .unwrap_err();
+        assert!(canonical.to_string().contains("newUrl"), "{canonical}");
+    }
+
+    #[test]
+    fn new_url_maps_to_update_input_and_url_stays_identity() {
+        let mapped = fields_of(map_line(
+            r#"{"url":"https://example.com/jobs/1","newUrl":"https://example.com/jobs/2"}"#,
+            None,
+        ));
+        assert_eq!(mapped.url.as_deref(), Some("https://example.com/jobs/2"));
+
+        let snake = fields_of(map_line(
+            r#"{"id":"job-1","new_url":" https://example.com/jobs/3 "}"#,
+            None,
+        ));
+        assert_eq!(snake.url.as_deref(), Some("https://example.com/jobs/3"));
+
+        let identity_only = fields_of(map_line(
+            r#"{"url":"https://example.com/jobs/1","status":"applied"}"#,
+            None,
+        ));
+        assert_eq!(identity_only.url, None);
     }
 
     #[test]

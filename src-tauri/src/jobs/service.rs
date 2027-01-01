@@ -248,6 +248,80 @@ fn recognized_ats_posting_identity(raw_url: &str) -> Option<(String, String)> {
     Some((board.provider, posting_id.to_owned()))
 }
 
+/// Shared rejection text for a posting URL that does not parse.
+pub const INVALID_JOB_URL_PREFIX: &str = "Invalid URL";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PlannedJobUrlChange {
+    pub url: String,
+    pub canonical_url: String,
+    pub source_external_id: Option<String>,
+}
+
+fn source_tracks_external_id(source: &str) -> bool {
+    matches!(source, "greenhouse" | "lever" | "ashby")
+}
+
+fn next_source_external_id_for_url(job: &Job, new_url: &str) -> Option<String> {
+    if !source_tracks_external_id(&job.source) {
+        return job.source_external_id.clone();
+    }
+    match recognized_ats_posting_identity(new_url) {
+        Some((provider, posting_id)) if provider == job.source => Some(posting_id),
+        _ => None,
+    }
+}
+
+/// Normalize a replacement posting URL and reject collisions before a write
+/// or a dry-run plan. The stored URL is the trimmed input; the canonical URL
+/// uses the same rules as job create and `jt exists`.
+pub(crate) fn planned_job_url_change(
+    conn: &Connection,
+    job: &Job,
+    raw_url: &str,
+) -> AppResult<PlannedJobUrlChange> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::from("URL cannot be empty"));
+    }
+    let canonical_url = normalize_canonical_url(trimmed)
+        .map_err(|err| AppError::from(format!("{INVALID_JOB_URL_PREFIX} '{trimmed}': {err}")))?;
+    let duplicate: Option<String> = conn
+        .query_row(
+            "SELECT id FROM jobs WHERE canonical_url = ?1",
+            params![canonical_url],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_sqlite)?;
+    if duplicate.as_deref().is_some_and(|id| id != job.id) {
+        return Err(AppError::from("A job with this URL is already tracked"));
+    }
+
+    let source_external_id = next_source_external_id_for_url(job, trimmed);
+    if let Some(external_id) = source_external_id.as_deref() {
+        let other: Option<String> = conn
+            .query_row(
+                "SELECT id FROM jobs WHERE source = ?1 AND source_external_id = ?2",
+                params![job.source, external_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite)?;
+        if other.as_deref().is_some_and(|id| id != job.id) {
+            return Err(AppError::from(
+                "A job with this posting ID is already tracked",
+            ));
+        }
+    }
+
+    Ok(PlannedJobUrlChange {
+        url: trimmed.to_string(),
+        canonical_url,
+        source_external_id,
+    })
+}
+
 pub(crate) fn watch_prune_blocks_posting(
     conn: &Connection,
     canonical_url: &str,
@@ -1802,8 +1876,11 @@ pub(crate) fn job_update_would_change(
         }
     }
     if let Some(url) = &updates.url {
-        let canonical = normalize_canonical_url(url.trim()).map_err(AppError::from)?;
-        if url.trim() != job.url || canonical != job.canonical_url {
+        let planned = planned_job_url_change(conn, &job, url)?;
+        if planned.url != job.url
+            || planned.canonical_url != job.canonical_url
+            || planned.source_external_id != job.source_external_id
+        {
             return Ok(true);
         }
     }
@@ -1895,27 +1972,13 @@ fn update_job_inner(
     let mut company_change: Option<(String, String)> = None;
     let mut next_url = existing.url.clone();
     let mut next_canonical = existing.canonical_url.clone();
+    let mut next_source_external_id = existing.source_external_id.clone();
 
     if let Some(url) = &updates.url {
-        let trimmed = url.trim();
-        if trimmed.is_empty() {
-            return Err(AppError::from("URL cannot be empty"));
-        }
-        next_url = trimmed.to_string();
-        next_canonical = normalize_canonical_url(trimmed).map_err(AppError::from)?;
-        let dup: Option<String> = conn
-            .query_row(
-                "SELECT id FROM jobs WHERE canonical_url = ?1",
-                params![next_canonical],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sqlite)?;
-        if let Some(id) = dup {
-            if id != job_id {
-                return Err(AppError::from("A job with this URL is already tracked"));
-            }
-        }
+        let planned = planned_job_url_change(conn, &existing, url)?;
+        next_url = planned.url;
+        next_canonical = planned.canonical_url;
+        next_source_external_id = planned.source_external_id;
     }
 
     if let Some(name) = &updates.company_name {
@@ -2021,6 +2084,7 @@ fn update_job_inner(
         || company_id != existing.company_id
         || next_url != existing.url
         || next_canonical != existing.canonical_url
+        || next_source_external_id != existing.source_external_id
         || next_status != existing.status
         || next_applied != existing.applied_at
         || notes != existing.notes
@@ -2038,8 +2102,9 @@ fn update_job_inner(
             r#"UPDATE jobs SET title=?1, company_id=?2, url=?3, canonical_url=?4, status=?5,
                applied_at=?6, notes=?7, description=?8, location=?9, is_new_from_watch=?10,
                is_favorite=?11, appeal=?12, salary_min=?13, salary_max=?14,
-               application_ease=?15, updated_at=?16, company_stability=?17
-               WHERE id=?18"#,
+               application_ease=?15, updated_at=?16, company_stability=?17,
+               source_external_id=?18
+               WHERE id=?19"#,
             params![
                 title,
                 company_id,
@@ -2058,6 +2123,7 @@ fn update_job_inner(
                 application_ease,
                 timestamp,
                 cache_value,
+                next_source_external_id,
                 job_id
             ],
         )
@@ -2067,8 +2133,8 @@ fn update_job_inner(
             r#"UPDATE jobs SET title=?1, company_id=?2, url=?3, canonical_url=?4, status=?5,
                applied_at=?6, notes=?7, description=?8, location=?9, is_new_from_watch=?10,
                is_favorite=?11, appeal=?12, salary_min=?13, salary_max=?14,
-               application_ease=?15, updated_at=?16
-               WHERE id=?17"#,
+               application_ease=?15, updated_at=?16, source_external_id=?17
+               WHERE id=?18"#,
             params![
                 title,
                 company_id,
@@ -2086,6 +2152,7 @@ fn update_job_inner(
                 salary_max,
                 application_ease,
                 timestamp,
+                next_source_external_id,
                 job_id
             ],
         )

@@ -226,6 +226,11 @@ jt add --file - --continue-on-error --no-backup --json
 jt update <job_id> --status applied --applied-at today --json
 jt note <job_id> "Recruiter phone screen scheduled for Friday" --json
 
+# Change a saved posting URL (id or current URL). --dry-run writes nothing.
+# jt apply uses newUrl; url still identifies the existing job.
+jt update <job_id> --url "https://boards.greenhouse.io/acme/jobs/456" --json
+jt update "https://boards.greenhouse.io/acme/jobs/123" --url "https://boards.greenhouse.io/acme/jobs/456" --dry-run --json
+
 # Same flags on several jobs: one transaction, one CSV rewrite, and one pre-write
 # copy of the full database when changes are needed unless --no-backup; only the newest
 # such backup is kept in <data_dir>/backups/. One-target

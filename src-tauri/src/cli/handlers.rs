@@ -1272,6 +1272,7 @@ fn prepare_update_write(
     let job = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     let company = company_name(conn, &job.company_id)?;
     let action = update_input_from_args(args, Some(&job))?;
+    validate_mapped_url_change(conn, &job, &action)?;
     Ok(prepared_write(target, job_id, &job, company, action))
 }
 
@@ -1283,10 +1284,24 @@ fn prepare_apply_write(
 ) -> AppResult<PreparedWrite> {
     let job = get_job_by_id(conn, job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
     let company = company_name(conn, &job.company_id)?;
-    // `row.url` is an identity key. `input_from_apply_row` does not copy it
+    // `row.url` is an identity key. `input_from_apply_row` copies `newUrl`
     // into `UpdateJobInput.url`.
     let action = input_from_apply_row(row, job.notes.as_deref())?;
+    validate_mapped_url_change(conn, &job, &action)?;
     Ok(prepared_write(target, job_id, &job, company, action))
+}
+
+fn validate_mapped_url_change(
+    conn: &Connection,
+    job: &Job,
+    action: &MappedUpdate,
+) -> AppResult<()> {
+    if let MappedUpdate::Fields(input) = action {
+        if let Some(url) = &input.url {
+            crate::jobs::service::planned_job_url_change(conn, job, url)?;
+        }
+    }
+    Ok(())
 }
 
 fn prepared_write(
@@ -1870,7 +1885,7 @@ pub fn update_input_from_args(
         notes,
         description,
         location,
-        url: None,
+        url: args.url.clone(),
         is_new_from_watch: None,
         is_favorite: if args.favorite {
             Some(true)
@@ -1933,10 +1948,13 @@ pub fn handle_update(
     if args.targets.len() > 1 {
         return handle_batch_update(conn, paths, args, json, quiet);
     }
-    if args.dry_run || args.continue_on_error || args.no_backup {
+    if args.continue_on_error || args.no_backup {
         return Err(AppError::from(
-            "--dry-run, --continue-on-error, and --no-backup apply only to a batch update (two or more targets) or to `jt apply`. A one-target update does not take a backup.",
+            "--continue-on-error and --no-backup apply only to a batch update (two or more targets) or to `jt apply`. A one-target update does not take a backup.",
         ));
+    }
+    if args.dry_run {
+        return handle_batch_update(conn, paths, args, json, quiet);
     }
     #[cfg(test)]
     LAST_SINGLE_UPDATE_JSON.with(|slot| *slot.borrow_mut() = None);
@@ -1954,6 +1972,11 @@ pub fn handle_update(
     } else {
         Some(get_job_by_id(conn, &job_id)?.ok_or_else(|| AppError::from("Job not found"))?)
     };
+    if let Some(job) = existing.as_ref() {
+        if let Some(url) = args.url.as_deref() {
+            crate::jobs::service::planned_job_url_change(conn, job, url)?;
+        }
+    }
 
     let changes_before = conn.total_changes();
     match update_input_from_args(&args, existing.as_ref())? {
@@ -2744,6 +2767,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
             dry_run: false,
             continue_on_error: false,
             no_backup: false,
@@ -2801,6 +2825,7 @@ mod tests {
         append.append_note = Some("Passed screen".to_string());
         append.appeal = Some(4);
         append.location = Some("Remote".to_string());
+        append.url = Some("https://example.com/jobs/moved".to_string());
         let input = fields_of(update_input_from_args(&append, Some(&existing)).unwrap());
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
         assert_eq!(input.status.as_deref(), Some("applied"));
@@ -2816,7 +2841,7 @@ mod tests {
         assert_eq!(input.company_stability, None);
         assert_eq!(input.salary_min, None);
         assert_eq!(input.description, None);
-        assert_eq!(input.url, None);
+        assert_eq!(input.url.as_deref(), Some("https://example.com/jobs/moved"));
 
         let mut now_date = bare_update_args();
         now_date.applied_at = Some("now".to_string());

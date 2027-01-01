@@ -64,6 +64,7 @@ When `jobs.csv` has pending external edits, ordinary CLI and desktop writes leav
 | Scored single add | `jt add <URL> --appeal N --application-ease N --salary-min N --salary-max N --json` |
 | Batch add from JSONL | `jt add --file keepers.jsonl --json` (`-F` is the same as `--file`) |
 | Status / applied date | `jt update <id> --status applied --applied-at today --json` |
+| Change a job's posting URL | `jt update <id_or_current_url> --url "<new_url>" --json` |
 | Same flags on several jobs | `jt update <id1> <id2> --status applied --json` |
 | Apply a JSONL triage file | `jt apply --file triage.jsonl --json` |
 | Plan a JSONL file without writing | `jt apply --file triage.jsonl --dry-run --json` |
@@ -92,7 +93,9 @@ A batch uses one transaction, one rotated pre-write backup through `pre_write_ba
 
 Batch_Add skips duplicates as `exists` (ok, not a failure), including a duplicate found while inserting, and reports that job's id, status, and `watchDisposition` when it has one. A later row in the same file with the same canonical URL is `duplicate_in_file` (also ok) and is not inserted. A row with both title and company skips the page fetch; description and location then come only from the row. A failed fetch is not a row error. Adds are never auto-favorited. Do not pass `-f` / `--favorite`, and do not write `"favorite": true`, unless the human explicitly asked to favorite. An omitted `favorite` leaves the job not favorite. A status, appeal, ease, salary, or notes value does not favorite the job.
 
-One-target `jt update` returns the same `JobDetail` JSON (or the same human text), refreshes CSV only when data changes, and takes no batch backup. `--dry-run`, `--continue-on-error`, and `--no-backup` are rejected on a single target and write nothing.
+One-target `jt update` returns the same `JobDetail` JSON (or the same human text), refreshes CSV only when data changes, and takes no batch backup. `--dry-run` on a one-target update plans without writing and prints the batch summary. `--continue-on-error` and `--no-backup` are rejected on a single target and write nothing.
+
+`jt update <id_or_current_url> --url <new_url>` replaces the stored posting URL and recomputes `canonical_url` with the same normalization as job create and `jt exists`. The job id, status, favorite flag, notes, scores, and other fields stay unchanged. Identify the job by id, id prefix, or its current URL. An invalid URL is rejected with `Invalid URL`. A change whose canonical URL already belongs to another job is rejected with `A job with this URL is already tracked`. `--dry-run` validates the same rules and writes nothing. A one-target URL change takes no pre-write backup; a batch URL change keeps the usual batch backup and CSV refresh. `jt apply` accepts `newUrl` / `new_url` for the replacement link. The `url` key still identifies the existing job. `canonicalUrl` / `canonical_url` is rejected because the canonical URL is computed from `newUrl`. Watch-sourced jobs (`greenhouse`, `lever`, `ashby`) also refresh `source_external_id` from the new URL when the offline board parser recognizes the same provider, so a later `jt sync` does not match the old posting id and overwrite the link.
 
 Two or more `jt update` targets, and every `jt apply`, share one transaction. Batches containing changes perform one CSV rewrite after commit and one pre-write copy of the full database under `<data_dir>/backups/` (one full pre-write copy; history retention now defaults to 10 runs; only the newest CLI backup is kept). `--no-backup` skips that copy. `--dry-run` resolves and validates but does not write SQLite, refresh the CSV, or take a backup. `--continue-on-error` commits the rows that succeed; the default rolls the whole batch back on the first error.
 
