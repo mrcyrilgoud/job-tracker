@@ -1184,6 +1184,7 @@ fn prepare_update_rows(conn: &Connection, args: &UpdateArgs) -> AppResult<Vec<Pr
             }
         }
     }
+    reject_duplicate_planned_urls(conn, &mut prepared)?;
     Ok(prepared)
 }
 
@@ -1221,7 +1222,38 @@ fn prepare_apply_rows(conn: &Connection, text: &str) -> AppResult<Vec<Prepared>>
             }
         }
     }
+    reject_duplicate_planned_urls(conn, &mut prepared)?;
     Ok(prepared)
+}
+
+/// Two rows in one batch can each pass the current-database collision check
+/// and still claim the same new canonical URL. Dry-run never writes, so this
+/// has to fail during planning.
+fn reject_duplicate_planned_urls(conn: &Connection, prepared: &mut [Prepared]) -> AppResult<()> {
+    let mut claimed: HashMap<String, String> = HashMap::new();
+    for row in prepared.iter_mut() {
+        let Prepared::Ready(write) = row else {
+            continue;
+        };
+        let MappedUpdate::Fields(input) = &write.action else {
+            continue;
+        };
+        let Some(url) = input.url.as_deref() else {
+            continue;
+        };
+        let job =
+            get_job_by_id(conn, &write.job_id)?.ok_or_else(|| AppError::from("Job not found"))?;
+        let planned = crate::jobs::service::planned_job_url_change(conn, &job, url)?;
+        if let Some(first) = claimed.get(&planned.canonical_url) {
+            *row = Prepared::Failed {
+                target: write.target.clone(),
+                error: format!("A job with this URL is already tracked (also planned by {first})"),
+            };
+        } else {
+            claimed.insert(planned.canonical_url, write.target.clone());
+        }
+    }
+    Ok(())
 }
 
 fn duplicate_job_error(job_id: &str, first: &str, second: &str) -> AppError {

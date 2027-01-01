@@ -2392,6 +2392,112 @@ mod tests {
     }
 
     #[test]
+    fn batch_url_dry_run_rejects_two_jobs_claiming_the_same_new_url() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/share-a", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/share-b", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &first,
+                &second,
+                "--url",
+                "https://example.com/jobs/shared?utm_source=x",
+                "--dry-run",
+            ]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_message, summary) = batch_summary_failure(err);
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        let failed = summary["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["ok"] == false)
+            .expect("duplicate planned URL should fail a row");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("A job with this URL is already tracked"),
+            "{failed}"
+        );
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &first)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-a"
+        );
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &second)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-b"
+        );
+        assert_eq!(csv_text(&paths), before);
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let write_err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--url", "https://example.com/jobs/shared"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_write_message, write_summary) = batch_summary_failure(write_err);
+        assert_eq!(write_summary["dryRun"], false);
+        assert!(write_summary["backupPath"].is_null());
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &first)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-a"
+        );
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let apply_err = handlers::apply_text(
+            &conn,
+            &paths,
+            &format!(
+                "{{\"id\":\"{first}\",\"newUrl\":\"https://example.com/jobs/shared\"}}\n{{\"id\":\"{second}\",\"newUrl\":\"https://example.com/jobs/shared/?utm_medium=x\"}}\n"
+            ),
+            &ApplyArgs {
+                file: PathBuf::from("-"),
+                dry_run: true,
+                continue_on_error: false,
+                no_backup: false,
+            },
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_apply_message, apply_summary) = batch_summary_failure(apply_err);
+        assert_eq!(apply_summary["dryRun"], true);
+        assert!(apply_summary["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["ok"] == false
+                && row["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("A job with this URL is already tracked")));
+        assert_eq!(csv_text(&paths), before);
+    }
+
+    #[test]
     fn apply_new_url_changes_link_and_url_key_still_identifies() {
         let (_temp, paths, conn) = batch_fixture();
         let job_id = insert_job(&conn, "https://example.com/jobs/apply-old", "Apply role");
