@@ -1115,6 +1115,8 @@ mod tests {
             "does not delete",
             "jt delete",
             "unless --favorite or --unfavorite is explicit",
+            "--url",
+            "canonicalUrl",
         ] {
             assert!(
                 update_help.contains(needle),
@@ -1140,6 +1142,8 @@ mod tests {
             "cannot delete",
             "jt delete",
             "omitted favorite key does not change is_favorite",
+            "newUrl",
+            "url key still identifies",
         ] {
             assert!(
                 apply_help.contains(needle),
@@ -1402,6 +1406,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
         };
         handlers::handle_update(&conn, &paths, update_args, true, true).unwrap();
 
@@ -1554,6 +1559,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
         };
         handlers::handle_update(&conn, &paths, set_appeal, true, true).unwrap();
         let scored = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1618,6 +1624,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
         };
         handlers::handle_update(&conn, &paths, clear_appeal, true, true).unwrap();
         let cleared = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1664,6 +1671,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
         };
         handlers::handle_update(&conn, &paths, set_ease, true, true).unwrap();
         let eased = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -1722,6 +1730,7 @@ mod tests {
             salary_max: None,
             clear_salary_min: false,
             clear_salary_max: false,
+            url: None,
         };
         handlers::handle_update(&conn, &paths, clear_ease, true, true).unwrap();
         let ease_cleared = crate::jobs::service::get_job_detail(&conn, &job_id)
@@ -2004,6 +2013,7 @@ mod tests {
                 salary_max: None,
                 clear_salary_min: false,
                 clear_salary_max: false,
+                url: None,
             },
             true,
             true,
@@ -2204,7 +2214,7 @@ mod tests {
         migrate::migrate(&conn).unwrap();
         let job_id = insert_job(&conn, "https://example.com/jobs/one-flag", "One role");
 
-        for flag in ["--dry-run", "--continue-on-error", "--no-backup"] {
+        for flag in ["--continue-on-error", "--no-backup"] {
             let err = handlers::handle_update(
                 &conn,
                 &paths,
@@ -2217,11 +2227,373 @@ mod tests {
             assert!(message.contains(flag), "expected {flag} in {message}");
         }
 
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--status", "applied", "--dry-run"]),
+            true,
+            true,
+        )
+        .unwrap();
+        let summary = handlers::take_batch_summary().expect("one-target dry-run summary");
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+
         let job = crate::jobs::service::get_job_by_id(&conn, &job_id)
             .unwrap()
             .unwrap();
         assert_eq!(job.status, "wishlist");
         assert!(!paths.data_dir.join("backups").exists());
+    }
+
+    #[test]
+    fn update_url_rewrites_canonical_url_and_preserves_job_fields() {
+        let (_temp, paths, conn) = batch_fixture();
+        let old_url = "https://boards.greenhouse.io/acme/jobs/111?utm_source=old";
+        let job_id = insert_job(&conn, old_url, "Reposted role");
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &job_id,
+                "--notes",
+                "Keep this note",
+                "--appeal",
+                "4",
+                "--favorite",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+        seed_csv(&conn, &paths);
+
+        let new_url = "https://job-boards.greenhouse.io/acme/jobs/222/?utm_campaign=repost";
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&job_id, "--url", new_url]),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let saved = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.id, job_id);
+        assert_eq!(saved.url, new_url);
+        assert_eq!(
+            saved.canonical_url,
+            crate::util::normalize_canonical_url(new_url).unwrap()
+        );
+        assert_eq!(saved.status, "wishlist");
+        assert_eq!(saved.notes.as_deref(), Some("Keep this note"));
+        assert_eq!(saved.appeal, Some(4));
+        assert!(saved.is_favorite);
+        assert_eq!(saved.title, "Reposted role");
+
+        let csv = csv_text(&paths);
+        assert!(csv.contains(&saved.canonical_url), "{csv}");
+        assert!(!csv.contains("jobs/111"), "{csv}");
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                "https://job-boards.greenhouse.io/acme/jobs/222",
+                "--url",
+                "https://job-boards.greenhouse.io/acme/jobs/333",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+        let moved = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(moved.id, job_id);
+        assert_eq!(
+            moved.canonical_url,
+            "https://job-boards.greenhouse.io/acme/jobs/333"
+        );
+        assert!(moved.is_favorite);
+    }
+
+    #[test]
+    fn update_url_dry_run_invalid_and_collision_write_nothing() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/keep", "Keep role");
+        let second = insert_job(&conn, "https://example.com/jobs/other", "Other role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &first,
+                "--url",
+                "https://example.com/jobs/moved?utm_source=x",
+                "--dry-run",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+        let summary = handlers::take_batch_summary().expect("url dry-run summary");
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        let unchanged = crate::jobs::service::get_job_by_id(&conn, &first)
+            .unwrap()
+            .unwrap();
+        assert_eq!(unchanged.url, "https://example.com/jobs/keep");
+        assert_eq!(csv_text(&paths), before);
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let invalid = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, "--url", "not-a-url"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(invalid.to_string().contains("Invalid URL"), "{invalid}");
+
+        let collision = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, "--url", "https://example.com/jobs/other"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            collision
+                .to_string()
+                .contains("A job with this URL is already tracked"),
+            "{collision}"
+        );
+        let still = crate::jobs::service::get_job_by_id(&conn, &first)
+            .unwrap()
+            .unwrap();
+        assert_eq!(still.canonical_url, "https://example.com/jobs/keep");
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &second)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/other"
+        );
+        assert_eq!(csv_text(&paths), before);
+    }
+
+    #[test]
+    fn batch_url_dry_run_rejects_two_jobs_claiming_the_same_new_url() {
+        let (_temp, paths, conn) = batch_fixture();
+        let first = insert_job(&conn, "https://example.com/jobs/share-a", "First role");
+        let second = insert_job(&conn, "https://example.com/jobs/share-b", "Second role");
+        seed_csv(&conn, &paths);
+        let before = csv_text(&paths);
+
+        let err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &first,
+                &second,
+                "--url",
+                "https://example.com/jobs/shared?utm_source=x",
+                "--dry-run",
+            ]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_message, summary) = batch_summary_failure(err);
+        assert_eq!(summary["dryRun"], true);
+        assert!(summary["backupPath"].is_null());
+        assert_eq!(summary["applied"], 0);
+        let failed = summary["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["ok"] == false)
+            .expect("duplicate planned URL should fail a row");
+        assert!(
+            failed["error"]
+                .as_str()
+                .unwrap()
+                .contains("A job with this URL is already tracked"),
+            "{failed}"
+        );
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &first)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-a"
+        );
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &second)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-b"
+        );
+        assert_eq!(csv_text(&paths), before);
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let write_err = handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[&first, &second, "--url", "https://example.com/jobs/shared"]),
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_write_message, write_summary) = batch_summary_failure(write_err);
+        assert_eq!(write_summary["dryRun"], false);
+        assert!(write_summary["backupPath"].is_null());
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &first)
+                .unwrap()
+                .unwrap()
+                .canonical_url,
+            "https://example.com/jobs/share-a"
+        );
+        assert!(!paths.data_dir.join("backups").exists());
+
+        let apply_err = handlers::apply_text(
+            &conn,
+            &paths,
+            &format!(
+                "{{\"id\":\"{first}\",\"newUrl\":\"https://example.com/jobs/shared\"}}\n{{\"id\":\"{second}\",\"newUrl\":\"https://example.com/jobs/shared/?utm_medium=x\"}}\n"
+            ),
+            &ApplyArgs {
+                file: PathBuf::from("-"),
+                dry_run: true,
+                continue_on_error: false,
+                no_backup: false,
+            },
+            true,
+            true,
+        )
+        .unwrap_err();
+        let (_apply_message, apply_summary) = batch_summary_failure(apply_err);
+        assert_eq!(apply_summary["dryRun"], true);
+        assert!(apply_summary["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["ok"] == false
+                && row["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("A job with this URL is already tracked")));
+        assert_eq!(csv_text(&paths), before);
+    }
+
+    #[test]
+    fn apply_new_url_changes_link_and_url_key_still_identifies() {
+        let (_temp, paths, conn) = batch_fixture();
+        let job_id = insert_job(&conn, "https://example.com/jobs/apply-old", "Apply role");
+        seed_csv(&conn, &paths);
+
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &format!(
+                r#"{{"url":"https://example.com/jobs/apply-old","newUrl":"https://example.com/jobs/apply-new/?utm_medium=x"}}"#
+            ),
+            &ApplyArgs {
+                file: PathBuf::from("-"),
+                dry_run: true,
+                continue_on_error: false,
+                no_backup: false,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let dry = handlers::take_batch_summary().expect("apply dry-run");
+        assert_eq!(dry["dryRun"], true);
+        assert_eq!(
+            crate::jobs::service::get_job_by_id(&conn, &job_id)
+                .unwrap()
+                .unwrap()
+                .url,
+            "https://example.com/jobs/apply-old"
+        );
+
+        handlers::apply_text(
+            &conn,
+            &paths,
+            &format!(
+                r#"{{"id":"{job_id}","new_url":"https://example.com/jobs/apply-new/?utm_medium=x","status":"wishlist"}}"#
+            ),
+            &ApplyArgs {
+                file: PathBuf::from("-"),
+                dry_run: false,
+                continue_on_error: false,
+                no_backup: true,
+            },
+            true,
+            true,
+        )
+        .unwrap();
+        let saved = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            saved.url,
+            "https://example.com/jobs/apply-new/?utm_medium=x"
+        );
+        assert_eq!(saved.canonical_url, "https://example.com/jobs/apply-new");
+        assert_eq!(saved.status, "wishlist");
+        assert!(csv_text(&paths).contains("https://example.com/jobs/apply-new"));
+
+        let rejected = crate::cli::apply::parse_apply_line(
+            r#"{"id":"job-1","canonicalUrl":"https://example.com/jobs/x"}"#,
+        )
+        .unwrap_err();
+        assert!(rejected.to_string().contains("newUrl"), "{rejected}");
+    }
+
+    #[test]
+    fn update_url_refreshes_watch_posting_id_for_sync() {
+        let (_temp, paths, conn) = batch_fixture();
+        let job_id = insert_job(
+            &conn,
+            "https://boards.greenhouse.io/acme/jobs/111",
+            "Watch role",
+        );
+        conn.execute(
+            "UPDATE jobs SET source = 'greenhouse', source_external_id = '111' WHERE id = ?1",
+            rusqlite::params![job_id],
+        )
+        .unwrap();
+
+        handlers::handle_update(
+            &conn,
+            &paths,
+            update_args(&[
+                &job_id,
+                "--url",
+                "https://boards.greenhouse.io/acme/jobs/222",
+            ]),
+            true,
+            true,
+        )
+        .unwrap();
+        let saved = crate::jobs::service::get_job_by_id(&conn, &job_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.source_external_id.as_deref(), Some("222"));
+        assert_eq!(saved.source, "greenhouse");
     }
 
     fn batch_fixture() -> (tempfile::TempDir, DataPaths, Connection) {
